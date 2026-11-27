@@ -45,14 +45,14 @@ def splits(tok: CharTokenizer, text: str, *, val_frac: float = 0.1) -> Splits:
 
 
 def get_batch(
-    d: Tensor, *, batch_size: int, block_size: int, device: str = 'cuda'
+    d: Tensor, *, batch_size: int, n_ctx: int, device: str = 'cuda'
 ) -> tuple[Tensor, Tensor]:
     """batch_size random windows of d; y is x shifted one token ahead."""
     # d: long[N]
     # out: x, y [?]
-    ix = torch.randint(len(d) - block_size, (batch_size,))  # [?]
-    x = torch.stack([d[i : i + block_size] for i in ix])  # [B, T]
-    y = torch.stack([d[i + 1 : i + 1 + block_size] for i in ix])  # [B, T]
+    ix = torch.randint(len(d) - n_ctx, (batch_size,))  # [?]
+    x = torch.stack([d[i : i + n_ctx] for i in ix])  # [B, T]
+    y = torch.stack([d[i + 1 : i + 1 + n_ctx] for i in ix])  # [B, T]
     return x.to(device), y.to(device)  # [?]
 
 
@@ -72,7 +72,7 @@ if __name__ == '__main__':
     ids = tok.encode('hello world')
     show(ids, f'`decoded`: {tok.decode(ids)!r}')
 
-    x, y = get_batch(data.train, batch_size=4, block_size=8)
+    x, y = get_batch(data.train, batch_size=4, n_ctx=8)
     show(x.shape, y.shape)
     # the same window, one character later
     show(

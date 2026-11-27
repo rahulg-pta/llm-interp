@@ -1,6 +1,6 @@
-"""A GPT: token + position embeddings, then n_layer pre-norm blocks (attention + MLP).
+"""A GPT: token + position embeddings, then n_layers pre-norm blocks (attention + MLP).
 
-Shape letters (B, T, E, V, nh, hs, L): [tool.basedpyright.dims] in pyproject.toml.
+Shape letters (B, T, D, V, nh, dh, M, L): [tool.basedpyright.dims] in pyproject.toml.
 """
 
 from dataclasses import dataclass
@@ -16,87 +16,169 @@ class ResidualProj(nn.Linear):
 
 
 class FlashAttention(nn.Module):
-    """Causal self-attention, all heads at once in one fused kernel."""
+    """Causal self-attention, all heads at once in one fused kernel.
 
-    def __init__(self, *, n_embed: int, n_head: int):
+    Hook points (nn.Identity, for register_forward_hook): hook_z, each head's output
+    [B, T, nh, dh] before out mixes the heads. W_Q, W_K, W_V, W_O: the weights per head,
+    as TransformerLens shapes them.
+    """
+
+    def __init__(self, *, d_model: int, n_heads: int):
         super().__init__()
-        assert n_embed % n_head == 0, 'n_embed must divide by n_head'
-        self.n_head = n_head
-        self.qkv = nn.Linear(n_embed, 3 * n_embed, bias=False)
-        self.proj = ResidualProj(n_embed, n_embed)
+        assert d_model % n_heads == 0, 'd_model must divide by n_heads'
+        self.n_heads = n_heads
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.out = ResidualProj(d_model, d_model)
+        self.hook_z = nn.Identity()
 
     def forward(self, x: Tensor) -> Tensor:
-        # x: [B, T, E]
+        # x: [B, T, D]
         # out: [?]
         q, k, v = rearrange(
-            self.qkv(x), 'b t (three nh hs) -> three b nh t hs', three=3, nh=self.n_head
+            self.qkv(x),
+            'b t (three nh dh) -> three b nh t dh',
+            three=3,
+            nh=self.n_heads,
         )  # [?]
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # [?]
-        out = rearrange(out, 'b nh t hs -> b t (nh hs)')  # [?]
-        return self.proj(out)  # [?]
+        z = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # [?]
+        z = self.hook_z(rearrange(z, 'b nh t dh -> b t nh dh'))  # [?]
+        return self.out(rearrange(z, 'b t nh dh -> b t (nh dh)'))  # [?]
+
+    def _qkv_heads(self) -> Tensor:
+        # out: [?]
+        return rearrange(
+            self.qkv.weight,
+            '(three nh dh) d -> three nh d dh',
+            three=3,
+            nh=self.n_heads,
+        )  # [?]
+
+    @property
+    def W_Q(self) -> Tensor:
+        """q = x @ W_Q[h] for head h."""
+        # out: [?]
+        return self._qkv_heads()[0]  # [?]
+
+    @property
+    def W_K(self) -> Tensor:
+        """k = x @ W_K[h] for head h."""
+        # out: [?]
+        return self._qkv_heads()[1]  # [?]
+
+    @property
+    def W_V(self) -> Tensor:
+        """v = x @ W_V[h] for head h."""
+        # out: [?]
+        return self._qkv_heads()[2]  # [?]
+
+    @property
+    def W_O(self) -> Tensor:
+        """out(z) = sum over h of z[..., h, :] @ W_O[h], plus out.bias."""
+        # out: [?]
+        return rearrange(
+            self.out.weight, 'd (nh dh) -> nh dh d', nh=self.n_heads
+        )  # [?]
 
 
-class FeedForward(nn.Module):
-    def __init__(self, *, n_embed: int):
+class MLP(nn.Module):
+    """fc_in, ReLU, fc_out. W_in, W_out: the weights as TransformerLens shapes them."""
+
+    def __init__(self, *, d_model: int, d_mlp: int):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(n_embed, 4 * n_embed),
-            nn.ReLU(),
-            ResidualProj(4 * n_embed, n_embed),
-        )
+        self.fc_in = nn.Linear(d_model, d_mlp)
+        self.fc_out = ResidualProj(d_mlp, d_model)
 
     def forward(self, x: Tensor) -> Tensor:
-        # x: [B, T, E]
+        # x: [B, T, D]
         # out: [?]
-        return self.net(x)  # [?]
+        return self.fc_out(F.relu(self.fc_in(x)))  # [?]
+
+    @property
+    def W_in(self) -> Tensor:
+        # out: [?]
+        return self.fc_in.weight.T  # [?]
+
+    @property
+    def W_out(self) -> Tensor:
+        # out: [?]
+        return self.fc_out.weight.T  # [?]
 
 
 class Block(nn.Module):
-    def __init__(self, *, n_embed: int, n_head: int):
-        super().__init__()
-        self.ln1 = nn.LayerNorm(n_embed)
-        self.ln2 = nn.LayerNorm(n_embed)
-        self.attn = FlashAttention(n_embed=n_embed, n_head=n_head)
-        self.ffwd = FeedForward(n_embed=n_embed)
+    """resid_mid = resid_pre + attn(ln1(resid_pre)), then
+    resid_post = resid_mid + mlp(ln2(resid_mid)).
 
-    def forward(self, x: Tensor) -> Tensor:
-        # x: [B, T, E]
+    Hook points: hook_resid_pre, hook_resid_mid, hook_resid_post, each [B, T, D].
+    """
+
+    def __init__(self, *, d_model: int, n_heads: int, d_mlp: int):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d_model)
+        self.ln2 = nn.LayerNorm(d_model)
+        self.attn = FlashAttention(d_model=d_model, n_heads=n_heads)
+        self.mlp = MLP(d_model=d_model, d_mlp=d_mlp)
+        self.hook_resid_pre = nn.Identity()
+        self.hook_resid_mid = nn.Identity()
+        self.hook_resid_post = nn.Identity()
+
+    def forward(self, resid_pre: Tensor) -> Tensor:
+        # resid_pre: [B, T, D]
         # out: [?]
-        x = x + self.attn(self.ln1(x))
-        x = x + self.ffwd(self.ln2(x))
-        return x  # [?]
+        resid_pre = self.hook_resid_pre(resid_pre)
+        resid_mid = self.hook_resid_mid(resid_pre + self.attn(self.ln1(resid_pre)))
+        resid_post = self.hook_resid_post(resid_mid + self.mlp(self.ln2(resid_mid)))
+        return resid_post  # [?]
 
 
 @dataclass
 class GPTConfig:
-    vocab_size: int
-    block_size: int
-    n_embed: int
-    n_head: int
-    n_layer: int
+    d_vocab: int
+    n_ctx: int
+    d_model: int
+    n_heads: int
+    n_layers: int
+
+    @property
+    def d_head(self) -> int:
+        return self.d_model // self.n_heads
+
+    @property
+    def d_mlp(self) -> int:
+        return 4 * self.d_model
 
 
 class GPT(nn.Module):
+    """embed + pos_embed, the blocks, ln_final, unembed (tied to embed).
+
+    Hook points: hook_embed, hook_pos_embed, each [B, T, D] / [T, D]; the blocks' own.
+    W_E, W_pos, W_U: the weights as TransformerLens shapes them.
+    """
+
     def __init__(self, cfg: GPTConfig):
         super().__init__()
-        self.n_layer = cfg.n_layer
-        self.block_size = cfg.block_size
-        self.token_embedding_table = nn.Embedding(cfg.vocab_size, cfg.n_embed)
-        self.position_embedding_table = nn.Embedding(cfg.block_size, cfg.n_embed)
+        self.n_layers = cfg.n_layers
+        self.n_ctx = cfg.n_ctx
+        self.embed = nn.Embedding(cfg.d_vocab, cfg.d_model)
+        self.pos_embed = nn.Embedding(cfg.n_ctx, cfg.d_model)
         self.blocks = nn.ModuleList(
-            [Block(n_embed=cfg.n_embed, n_head=cfg.n_head) for _ in range(cfg.n_layer)]
+            [
+                Block(d_model=cfg.d_model, n_heads=cfg.n_heads, d_mlp=cfg.d_mlp)
+                for _ in range(cfg.n_layers)
+            ]
         )
-        self.ln_f = nn.LayerNorm(cfg.n_embed)
-        self.lm_head = nn.Linear(cfg.n_embed, cfg.vocab_size, bias=False)
+        self.ln_final = nn.LayerNorm(cfg.d_model)
+        self.unembed = nn.Linear(cfg.d_model, cfg.d_vocab, bias=False)
+        self.hook_embed = nn.Identity()
+        self.hook_pos_embed = nn.Identity()
         self.apply(self._init_weights)
-        self.lm_head.weight = self.token_embedding_table.weight  # tied
+        self.unembed.weight = self.embed.weight  # tied
 
     def _init_weights(self, module: nn.Module) -> None:
         with torch.no_grad():
             if isinstance(module, nn.Linear):
                 std = 0.02
                 if isinstance(module, ResidualProj):
-                    std *= (2 * self.n_layer) ** -0.5
+                    std *= (2 * self.n_layers) ** -0.5
                 module.weight.normal_(mean=0.0, std=std)
                 if module.bias is not None:
                     module.bias.zero_()
@@ -107,12 +189,29 @@ class GPT(nn.Module):
         # idx: long[B, T]
         # out: [?]
         B, T = idx.shape
-        x = self.token_embedding_table(idx)  # [?]
-        pos = self.position_embedding_table(torch.arange(T, device=idx.device))  # [?]
-        x = x + pos
+        embed = self.hook_embed(self.embed(idx))  # [?]
+        pos = self.hook_pos_embed(
+            self.pos_embed(torch.arange(T, device=idx.device))
+        )  # [?]
+        resid = embed + pos  # [?]
         for block in self.blocks:
-            x = block(x)
-        return self.lm_head(self.ln_f(x))  # [?]
+            resid = block(resid)
+        return self.unembed(self.ln_final(resid))  # [?]
+
+    @property
+    def W_E(self) -> Tensor:
+        # out: [?]
+        return self.embed.weight  # [?]
+
+    @property
+    def W_pos(self) -> Tensor:
+        # out: [?]
+        return self.pos_embed.weight  # [?]
+
+    @property
+    def W_U(self) -> Tensor:
+        # out: [?]
+        return self.unembed.weight.T  # [?]
 
 
 if __name__ == '__main__':
@@ -127,17 +226,25 @@ if __name__ == '__main__':
     tok = CharTokenizer(text)
     data = splits(tok, text)
 
-    cfg = GPTConfig(
-        vocab_size=tok.vocab_size, block_size=8, n_embed=64, n_head=4, n_layer=3
-    )
+    cfg = GPTConfig(d_vocab=tok.vocab_size, n_ctx=8, d_model=64, n_heads=4, n_layers=3)
     model = GPT(cfg).to('cuda')
-    for c in (cfg, replace(cfg, n_layer=6)):
+    for c in (cfg, replace(cfg, n_layers=6)):
         n_params = sum(p.numel() for p in GPT(c).parameters())
-        show(f'`n_layer={c.n_layer}`: {n_params:,} params')
+        show(f'`n_layers={c.n_layers}`: {n_params:,} params')
 
-    x, y = get_batch(data.train, batch_size=32, block_size=cfg.block_size)
+    x, y = get_batch(data.train, batch_size=32, n_ctx=cfg.n_ctx)
     logits = model(x)
     show(x.shape, logits.shape)
     # untrained, so close to uniform over the vocab: loss ≈ ln(V)
     loss = F.cross_entropy(logits.flatten(0, 1), y.flatten())
     show(loss.item(), math.log(tok.vocab_size))
+
+    # hook points: keep the residual stream after block 0's attention
+    acts = {}  # {str: [B, T, D]}
+    handle = model.blocks[0].hook_resid_mid.register_forward_hook(
+        lambda module, args, out: acts.update(resid_mid=out)
+    )
+    model(x)
+    handle.remove()
+    attn = model.blocks[0].attn
+    show(acts['resid_mid'].shape, attn.W_Q.shape, attn.W_O.shape, model.W_U.shape)

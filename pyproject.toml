@@ -25,16 +25,17 @@ dev = [
 typeCheckingMode = "off"
 strictListInference = true   # also strictSetInference / strictDictionaryInference if wanted
 
-# The fork prints tensor shapes with these letters in every file (cfg.n_head, self.n_head and
-# n_head are all nh). A module docstring's `dims:` section, with the same lines, overrides them.
+# The fork prints tensor shapes with these letters in every file (cfg.n_heads, self.n_heads and
+# n_heads are all nh). A module docstring's `dims:` section, with the same lines, overrides them.
 [tool.basedpyright.dims]
 B = "batch_size"  # rows in a batch
-T = "block_size"  # context length
-E = "n_embed"  # embedding size
-V = "vocab_size"  # tokens in the vocabulary
-nh = "n_head"  # attention heads
-hs = "head_size = E/nh"  # head size
-L = "n_layer"  # transformer blocks
+T = "n_ctx"  # context length
+D = "d_model"  # residual stream width
+V = "d_vocab"  # tokens in the vocabulary
+nh = "n_heads"  # attention heads
+dh = "d_head = D/nh"  # head size
+M = "d_mlp"  # MLP hidden width
+L = "n_layers"  # transformer blocks
 
 
 [tool.ruff]
