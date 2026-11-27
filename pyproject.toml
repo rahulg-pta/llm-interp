@@ -5,6 +5,7 @@ description = "Train a small GPT on TinyStories with torch builtins, then do mec
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
+    "einops>=0.8.2",
     "executing>=2.3.0",
     "joblib>=1.6.0",
     "numpy>=2.5.5",
@@ -24,11 +25,26 @@ dev = [
 typeCheckingMode = "off"
 strictListInference = true   # also strictSetInference / strictDictionaryInference if wanted
 
+# The fork prints tensor shapes with these letters in every file (cfg.n_head, self.n_head and
+# n_head are all nh). A module docstring's `dims:` section, with the same lines, overrides them.
+[tool.basedpyright.dims]
+B = "batch_size"  # rows in a batch
+T = "block_size"  # context length
+E = "n_embed"  # embedding size
+V = "vocab_size"  # tokens in the vocabulary
+nh = "n_head"  # attention heads
+hs = "head_size = E/nh"  # head size
+L = "n_layer"  # transformer blocks
+
 
 [tool.ruff]
+# excludes hold for files named on the command line (and by the editor) too
+force-exclude = true
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+# nbtools is copied from llm as is (comments wrapped at 100)
+exclude = ["src/nbtools/*"]
 
 
 [tool.ruff.format]

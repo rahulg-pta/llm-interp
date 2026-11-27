@@ -1,9 +1,6 @@
 """Text data: a char tokenizer, train/val splits, random batches.
 
-dims:
-    N = tokens in a split
-    B = batch_size          rows in a batch
-    T = block_size          context length
+N = tokens in a split. The other letters: [tool.basedpyright.dims] in pyproject.toml.
 """
 
 from pathlib import Path
