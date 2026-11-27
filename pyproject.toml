@@ -1,0 +1,39 @@
+[project]
+name = "llm-interp"
+version = "0.1.0"
+description = "Train a small GPT on TinyStories with torch builtins, then do mechanistic interpretability on it"
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "executing>=2.3.0",
+    "joblib>=1.6.0",
+    "numpy>=2.5.5",
+    "torch>=2.15.0",
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.4.0",
+    # format and fixes on save in VS Code (rgsk.ruffgrid). No basedpyright needed: VS Code runs
+    # the local fork through the user setting basedpyright.fork.enabled
+    "ruff>=0.16.2",
+    "ruffgrid",
+]
+
+[tool.basedpyright]
+typeCheckingMode = "off"
+strictListInference = true   # also strictSetInference / strictDictionaryInference if wanted
+
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.uv.sources]
+ruffgrid = { path = "../ruffgrid", editable = true }
