@@ -7,6 +7,8 @@ dims:
 """
 
 from pathlib import Path
+from types import SimpleNamespace as namespace
+from typing import Protocol
 
 import torch
 from torch import Tensor
@@ -29,16 +31,20 @@ class CharTokenizer:
         return ''.join(self.itoc[i] for i in ids)
 
 
-def load_splits(
-    path: Path = DATA / 'input.txt', *, val_frac: float = 0.1
-) -> tuple[CharTokenizer, Tensor, Tensor]:
-    """The file as one token stream, the last val_frac of it held out for validation."""
-    # out: tok, train, val
-    text = path.read_text()
-    tok = CharTokenizer(text)
+def load_text(path: Path = DATA / 'input.txt') -> str:
+    return path.read_text()
+
+
+class Splits(Protocol):  # what splits returns
+    train: Tensor  # long[N]
+    val: Tensor  # long[N]
+
+
+def splits(tok: CharTokenizer, text: str, *, val_frac: float = 0.1) -> Splits:
+    """text as one token stream, the last val_frac of it held out for validation."""
     data = torch.tensor(tok.encode(text), dtype=torch.long)  # [N]
     n = int((1 - val_frac) * len(data))
-    return tok, data[:n], data[n:]
+    return namespace(train=data[:n], val=data[n:])
 
 
 def get_batch(
@@ -50,24 +56,26 @@ def get_batch(
     ix = torch.randint(len(d) - block_size, (batch_size,))  # [?]
     x = torch.stack([d[i : i + block_size] for i in ix])  # [B, T]
     y = torch.stack([d[i + 1 : i + 1 + block_size] for i in ix])  # [B, T]
-    return x.to(device), y.to(device)
+    return x.to(device), y.to(device)  # [?]
 
 
 if __name__ == '__main__':
     from nbtools import show
 
     torch.manual_seed(0)  # the same batch every run
-    tok, train, val = load_splits()
+    text = load_text()
+    tok = CharTokenizer(text)
+    data = splits(tok, text)
     show(
         f'`vocab`: {tok.vocab_size}',
-        f'`train tokens`: {len(train):,}',
-        f'`val tokens`: {len(val):,}',
+        f'`train tokens`: {len(data.train):,}',
+        f'`val tokens`: {len(data.val):,}',
     )
 
     ids = tok.encode('hello world')
     show(ids, f'`decoded`: {tok.decode(ids)!r}')
 
-    x, y = get_batch(train, batch_size=4, block_size=8)
+    x, y = get_batch(data.train, batch_size=4, block_size=8)
     show(x.shape, y.shape)
     # the same window, one character later
     show(

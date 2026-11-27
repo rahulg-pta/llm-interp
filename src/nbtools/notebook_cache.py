@@ -130,7 +130,9 @@ class NotebookCache:
         # refuses a version below the highest one func's cell has run with, and records this one.
         # A cell is its code with the version taken out, so a bump keeps it the same cell
         cell = normalized(
-            VERSION.sub(r'\1', without_keep(''.join(linecache.getlines(inspect.getfile(func)))))
+            VERSION.sub(
+                r'\1', without_keep(''.join(linecache.getlines(inspect.getfile(func))))
+            )
         )
         name = f'{func.__qualname__} {digest(cell)}'
         seen: dict[str, int] = (
@@ -191,7 +193,9 @@ class NotebookCache:
         file = inspect.getfile(func)
         cell = normalized(without_keep(''.join(linecache.getlines(file))))
         stand_in = str(Path(file).with_name(f'cell-{digest(cell)}.py'))
-        source = normalized(without_keep(textwrap.dedent(inspect.getsource(func)))) + '\n'
+        source = (
+            normalized(without_keep(textwrap.dedent(inspect.getsource(func)))) + '\n'
+        )
         linecache.cache[stand_in] = (
             len(source),
             None,
@@ -216,7 +220,9 @@ class NotebookCache:
         # this cell code's stored calls, one folder per set of arguments
         folder = Path(memorized.store_backend.location) / memorized.func_id
         stored = (
-            sum((d / 'output.pkl').exists() for d in folder.iterdir()) if folder.exists() else 0
+            sum((d / 'output.pkl').exists() for d in folder.iterdir())
+            if folder.exists()
+            else 0
         )
         name = func.__qualname__
         # each cell folder records its version, so keep never copies across a bump
@@ -243,18 +249,24 @@ class NotebookCache:
                 return
             want = {
                 k: repr(v)
-                for k, v in filter_args(memorized.func, memorized.ignore, args, kwargs).items()
+                for k, v in filter_args(
+                    memorized.func, memorized.ignore, args, kwargs
+                ).items()
             }
             found = []
             for meta in folder.parent.parent.glob(f'*/{folder.name}/*/metadata.json'):
-                if meta.parent.parent == folder or not (meta.parent / 'output.pkl').exists():
+                if (
+                    meta.parent.parent == folder
+                    or not (meta.parent / 'output.pkl').exists()
+                ):
                     continue
                 stamp = meta.parent.parent / 'cache_version'
                 if (int(stamp.read_text()) if stamp.exists() else 1) != version:
                     continue  # another version: a bump means recompute
                 old = json.loads(meta.read_text())['input_args']
                 if set(old) <= set(want) and all(
-                    old[k] == v if k in old else defaults.get(k) == v for k, v in want.items()
+                    old[k] == v if k in old else defaults.get(k) == v
+                    for k, v in want.items()
                 ):
                     found.append(meta.parent)
             if not found:
@@ -279,7 +291,9 @@ class NotebookCache:
                 return None
             found = []
             for root in self.also:
-                for out in (root / 'joblib').glob(f'*/{folder.name}/{args_id}/output.pkl'):
+                for out in (root / 'joblib').glob(
+                    f'*/{folder.name}/{args_id}/output.pkl'
+                ):
                     other = out.parent.parent
                     code = (other / 'func_code.py').read_text().split('\n', 1)[-1]
                     stamp = other / 'cache_version'
@@ -310,10 +324,14 @@ class NotebookCache:
             result, printed = cached(*args, **kwargs)
             if not ran and not quiet:
                 # a result keep=True copied in says so on every replay
-                meta = folder / memorized._get_args_id(*args, **kwargs) / 'metadata.json'
+                meta = (
+                    folder / memorized._get_args_id(*args, **kwargs) / 'metadata.json'
+                )
                 copied = json.loads(meta.read_text()).get('copied_by_keep_from')
                 if copied:
-                    print(f'{name}: result copied by keep=True from older code (cell {copied})')
+                    print(
+                        f'{name}: result copied by keep=True from older code (cell {copied})'
+                    )
                 print(printed, end='')
             return result
 
