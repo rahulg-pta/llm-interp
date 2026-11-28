@@ -135,6 +135,10 @@ class GPTConfig:
     d_model: int
     n_heads: int
     n_layers: int
+    # unembed shares embed's weight. Untied, W_U is its own matrix, which interp reads
+    # more cleanly (direct logit attribution, logit lens). True: checkpoints saved
+    # before this field load as they were trained
+    tie_embed: bool = True
 
     @property
     def d_head(self) -> int:
@@ -146,7 +150,7 @@ class GPTConfig:
 
 
 class GPT(nn.Module):
-    """embed + pos_embed, the blocks, ln_final, unembed (tied to embed).
+    """embed + pos_embed, the blocks, ln_final, unembed (cfg.tie_embed: tied to embed).
 
     Hook points: hook_embed, hook_pos_embed, each [B, T, D] / [T, D]; the blocks' own.
     W_E, W_pos, W_U: the weights as TransformerLens shapes them.
@@ -170,7 +174,8 @@ class GPT(nn.Module):
         self.hook_embed = nn.Identity()
         self.hook_pos_embed = nn.Identity()
         self.apply(self._init_weights)
-        self.unembed.weight = self.embed.weight  # tied
+        if cfg.tie_embed:
+            self.unembed.weight = self.embed.weight
 
     def _init_weights(self, module: nn.Module) -> None:
         with torch.no_grad():

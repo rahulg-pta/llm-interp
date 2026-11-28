@@ -44,6 +44,9 @@ STYLES = {
     'D': ('\033[34m', ''),  # blue expr, plain =
     'E': ('\033[32m', ''),  # green expr, plain =
     'F': ('\033[36m', '\033[36m'),  # cyan expr and =
+    # A's cyan as RGB (VS Code's terminal cyan #11A8CD), for viewers that draw ANSI cyan
+    # in their own palette (Modal's log: a darker blue)
+    'G': ('\033[38;2;17;168;205m', ''),
 }
 STYLE = os.environ.get('SHOW_STYLE', 'A')
 
@@ -54,8 +57,11 @@ def paint(text: str, code: str) -> str:
 
 def color_on() -> bool:
     # ANSI renders in a terminal and in Jupyter's output; elsewhere (a log file) it's junk
+    # FORCE_COLOR: a log viewer that renders ANSI but isn't a terminal (Modal's)
     if os.environ.get('NO_COLOR'):
         return False
+    if os.environ.get('FORCE_COLOR'):
+        return True
     return sys.stdout.isatty() or 'ipykernel' in sys.modules
 
 

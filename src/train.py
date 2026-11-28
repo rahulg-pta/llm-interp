@@ -51,6 +51,19 @@ class TrainConfig:
     grad_clip: float = 1.0  # max global grad norm
     eval_every: int = 100
     eval_iters: int = 50  # batches per split in each loss estimate
+    # the weights at snapshot_steps(steps), into the run's snapshots/: how the model
+    # changes over training
+    snapshots: bool = False
+    loss_every: int = 100  # the mean train loss over each this many steps, to run.jsonl
+
+
+def snapshot_steps(steps: int) -> list[int]:
+    """Dense early, where the model changes fast (induction heads form in the first
+    few thousand steps), sparse once the loss is flat: every 100 to 3000, every 1000
+    to 10000, every 2500 after, and the last step.
+    """
+    out = [*range(0, 3000, 100), *range(3000, 10000, 1000), *range(10000, steps, 2500)]
+    return [s for s in out if s < steps] + [steps]
 
 
 def batch_loss(model: GPT, x: Tensor, y: Tensor) -> Tensor:
@@ -70,10 +83,14 @@ def estimate_loss(
     was_training = model.training
     model.eval()
     out = {}
-    for name, d in {'train': data.train, 'val': data.val}.items():
+    for name, d, starts in [
+        ('train', data.train, data.train_starts),
+        ('val', data.val, data.val_starts),
+    ]:
         losses = [
             batch_loss(
-                model, *get_batch(d, batch_size=batch_size, n_ctx=model.n_ctx)
+                model,
+                *get_batch(d, batch_size=batch_size, n_ctx=model.n_ctx, starts=starts),
             ).item()
             for _ in range(n_iters)
         ]
@@ -88,7 +105,7 @@ def train(
     """Train in place; returns a row per evaluation. With a run, each row goes to its
     run.jsonl, and the model to its checkpoint.pt at every new best val loss.
     """
-    params = list(model.parameters())  # the tied embed/unembed weight once
+    params = list(model.parameters())  # a tied embed/unembed weight once
     opt = torch.optim.AdamW(
         [
             # decay the matrices only, not LayerNorm weights and biases
@@ -107,6 +124,8 @@ def train(
     # the largest pre-clip grad norm since the last eval, so a spike shows even when it
     # falls between evals. Kept on the GPU, so no host sync per step
     max_grad_norm = torch.zeros((), device='cuda')
+    loss_sum = torch.zeros((), device='cuda')  # since the last loss_every line
+    snap_at = set(snapshot_steps(cfg.steps)) if cfg.snapshots and run else set()
     t0 = time.perf_counter()
     model.train()
     for step in range(cfg.steps + 1):
@@ -142,12 +161,30 @@ def train(
                         step=step,
                         val_loss=row.val_loss,
                     )
+        if step in snap_at:
+            assert run is not None
+            save_snapshot(run.dir, model, step=step)
+        if run is not None and step > 0 and step % cfg.loss_every == 0:
+            run.write(
+                {
+                    'event': 'train_loss',
+                    'step': step,
+                    'train_loss': loss_sum.item() / cfg.loss_every,
+                }
+            )
+            loss_sum.zero_()
         if step == cfg.steps:
             break
         for group in opt.param_groups:
             group['lr'] = lr
-        x, y = get_batch(data.train, batch_size=cfg.batch_size, n_ctx=model.n_ctx)
+        x, y = get_batch(
+            data.train,
+            batch_size=cfg.batch_size,
+            n_ctx=model.n_ctx,
+            starts=data.train_starts,
+        )
         loss = batch_loss(model, x, y)
+        loss_sum += loss.detach()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
@@ -179,6 +216,21 @@ def save_checkpoint(
     tmp.replace(path)
 
 
+def save_snapshot(run_dir: Path, model: GPT, *, step: int) -> None:
+    """The weights after step updates, to run_dir/snapshots/<step>.pt."""
+    path = run_dir / 'snapshots' / f'{step:05d}.pt'
+    path.parent.mkdir(exist_ok=True)
+    torch.save({'gpt_cfg': asdict(model.cfg), 'model': model.state_dict()}, path)
+
+
+def load_snapshot(run_dir: Path, step: int, device: str = 'cuda') -> GPT:
+    """The model as it was after step updates (snapshot_steps), in eval mode."""
+    snap = torch.load(run_dir / 'snapshots' / f'{step:05d}.pt', map_location=device)
+    model = GPT(GPTConfig(**snap['gpt_cfg'])).to(device)
+    model.load_state_dict(snap['model'])
+    return model.eval()
+
+
 def load_checkpoint(run_dir: Path, device: str = 'cuda') -> GPT:
     """The model in run_dir/checkpoint.pt (the run's best), in eval mode."""
     ckpt = torch.load(run_dir / 'checkpoint.pt', map_location=device)
@@ -189,15 +241,31 @@ def load_checkpoint(run_dir: Path, device: str = 'cuda') -> GPT:
 
 @torch.no_grad()
 def generate(
-    model: GPT, idx: Tensor, n_new: int, *, temperature: float = 1.0
+    model: GPT,
+    idx: Tensor,
+    n_new: int,
+    *,
+    temperature: float = 1.0,
+    top_p: float | None = None,
 ) -> Tensor:
-    """idx with n_new sampled tokens appended, each from the last n_ctx tokens."""
+    """idx with n_new sampled tokens appended, each from the last n_ctx tokens.
+
+    top_p: sample only from the most likely tokens whose probabilities add up to
+    top_p (nucleus sampling). Plain sampling at temperature 1 now and then picks a
+    rare token, and the story derails from there; 0.8 and 0.95 keep it on track.
+    """
     # idx: long[B T]
     # out: [?]
     for _ in range(n_new):
         logits = model(idx[:, -model.n_ctx :])[:, -1] / temperature  # [?]
         probs = F.softmax(logits, dim=-1)  # [?]
-        next_id = torch.multinomial(probs, num_samples=1)  # [?]
+        if top_p is not None:
+            p, order = probs.sort(dim=-1, descending=True)
+            # keep a token while the ones before it sum to under top_p: the top one
+            # always stays
+            keep = p.cumsum(dim=-1) - p < top_p
+            probs = torch.zeros_like(probs).scatter(-1, order, p * keep)
+        next_id = torch.multinomial(probs, num_samples=1)
         idx = torch.cat([idx, next_id], dim=1)
     return idx  # long[B T+n_new]
 
