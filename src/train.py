@@ -238,5 +238,5 @@ if __name__ == '__main__':
     show(torch.equal(model(x), loaded(x)))
 
     idx = torch.tensor([tok.encode('\n')], device='cuda')
-    show('`generation:`')
+    show('\n`generation:`')
     print(tok.decode(generate(model, idx, 200)[0].tolist()))

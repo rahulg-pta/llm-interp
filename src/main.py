@@ -45,6 +45,7 @@ def main():
         # can come before the last step, so sample from that model
         model = load_checkpoint(run.dir)
         idx = torch.tensor([tok.encode('\n')], device='cuda')
+        show('\n`generation:`')
         print(tok.decode(generate(model, idx, 500)[0].tolist()))
 
 

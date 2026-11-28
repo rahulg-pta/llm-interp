@@ -80,10 +80,12 @@ class Run:
         started_at = time.strftime(TIME_FORMAT, self.started)
         self.write({'event': 'start', 'time': started_at})
         self.write({'event': 'config', **config})
+        print('-----')
         print(self.log_path.relative_to(ROOT, walk_up=True))  # runs/<name>/run.log
         print(f'run started {started_at}')
         for k, v in config.items():  # one line per part: gpt=..., then train=...
             print(f'{k}={v}')
+        print('-----')
 
     @property
     def checkpoint_path(self) -> Path:
@@ -128,9 +130,9 @@ class Run:
         finished_at = time.strftime(TIME_FORMAT)
         elapsed_s = round(time.time() - self.t0, 1)
         # the .log's last line says how the run ended; without one, it was killed.
-        # After a blank line, apart from whatever the run printed last
+        print('-----')
         print(
-            f'\nrun {status} {finished_at} ({elapsed_s:.0f}s)'
+            f'run {status} {finished_at} ({elapsed_s:.0f}s)'
             + (f': {error_line}' if error_line else '')
         )
         self.write(
