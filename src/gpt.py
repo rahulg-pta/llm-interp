@@ -75,9 +75,7 @@ class FlashAttention(nn.Module):
     def W_O(self) -> Tensor:
         """out(z) = sum over h of z[..., h, :] @ W_O[h], plus out.bias."""
         # out: [?]
-        return rearrange(
-            self.out.weight, 'D (H Dh) -> H Dh D', H=self.n_heads
-        )  # [?]
+        return rearrange(self.out.weight, 'D (H Dh) -> H Dh D', H=self.n_heads)  # [?]
 
 
 class MLP(nn.Module):
@@ -156,6 +154,7 @@ class GPT(nn.Module):
 
     def __init__(self, cfg: GPTConfig):
         super().__init__()
+        self.cfg = cfg  # saved with checkpoints, to build the model again
         self.n_layers = cfg.n_layers
         self.n_ctx = cfg.n_ctx
         self.embed = nn.Embedding(cfg.d_vocab, cfg.d_model)

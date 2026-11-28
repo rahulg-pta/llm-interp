@@ -16,3 +16,6 @@ scratch.py
 prac.ipynb
 rough.ipynb
 practice.ipynb
+# training runs (logs, checkpoints) and notebook caches
+runs/
+cache/
