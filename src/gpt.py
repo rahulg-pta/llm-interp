@@ -32,23 +32,23 @@ class FlashAttention(nn.Module):
         self.hook_z = nn.Identity()
 
     def forward(self, x: Tensor) -> Tensor:
-        # x: [B, T, D]
+        # x: [B T D]
         # out: [?]
         q, k, v = rearrange(
             self.qkv(x),
-            'b t (three nh dh) -> three b nh t dh',
+            'B T (three nh dh) -> three B nh T dh',
             three=3,
             nh=self.n_heads,
         )  # [?]
         z = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # [?]
-        z = self.hook_z(rearrange(z, 'b nh t dh -> b t nh dh'))  # [?]
-        return self.out(rearrange(z, 'b t nh dh -> b t (nh dh)'))  # [?]
+        z = self.hook_z(rearrange(z, 'B nh T dh -> B T nh dh'))  # [?]
+        return self.out(rearrange(z, 'B T nh dh -> B T (nh dh)'))  # [?]
 
     def _qkv_heads(self) -> Tensor:
         # out: [?]
         return rearrange(
             self.qkv.weight,
-            '(three nh dh) d -> three nh d dh',
+            '(three nh dh) D -> three nh D dh',
             three=3,
             nh=self.n_heads,
         )  # [?]
@@ -76,7 +76,7 @@ class FlashAttention(nn.Module):
         """out(z) = sum over h of z[..., h, :] @ W_O[h], plus out.bias."""
         # out: [?]
         return rearrange(
-            self.out.weight, 'd (nh dh) -> nh dh d', nh=self.n_heads
+            self.out.weight, 'D (nh dh) -> nh dh D', nh=self.n_heads
         )  # [?]
 
 
@@ -89,7 +89,7 @@ class MLP(nn.Module):
         self.fc_out = ResidualProj(d_mlp, d_model)
 
     def forward(self, x: Tensor) -> Tensor:
-        # x: [B, T, D]
+        # x: [B T D]
         # out: [?]
         return self.fc_out(F.relu(self.fc_in(x)))  # [?]
 
@@ -122,7 +122,7 @@ class Block(nn.Module):
         self.hook_resid_post = nn.Identity()
 
     def forward(self, resid_pre: Tensor) -> Tensor:
-        # resid_pre: [B, T, D]
+        # resid_pre: [B T D]
         # out: [?]
         resid_pre = self.hook_resid_pre(resid_pre)
         resid_mid = self.hook_resid_mid(resid_pre + self.attn(self.ln1(resid_pre)))
@@ -186,7 +186,7 @@ class GPT(nn.Module):
                 module.weight.normal_(mean=0.0, std=0.02)
 
     def forward(self, idx: Tensor) -> Tensor:
-        # idx: long[B, T]
+        # idx: long[B T]
         # out: [?]
         B, T = idx.shape
         embed = self.hook_embed(self.embed(idx))  # [?]
@@ -240,7 +240,7 @@ if __name__ == '__main__':
     show(loss.item(), math.log(tok.vocab_size))
 
     # hook points: keep the residual stream after block 0's attention
-    acts = {}  # {str: [B, T, D]}
+    acts = {}  # {str: [B T D]}
     handle = model.blocks[0].hook_resid_mid.register_forward_hook(
         lambda module, args, out: acts.update(resid_mid=out)
     )

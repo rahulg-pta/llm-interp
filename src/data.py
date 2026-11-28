@@ -51,8 +51,8 @@ def get_batch(
     # d: long[N]
     # out: x, y [?]
     ix = torch.randint(len(d) - n_ctx, (batch_size,))  # [?]
-    x = torch.stack([d[i : i + n_ctx] for i in ix])  # [B, T]
-    y = torch.stack([d[i + 1 : i + 1 + n_ctx] for i in ix])  # [B, T]
+    x = torch.stack([d[i : i + n_ctx] for i in ix])  # [B T]
+    y = torch.stack([d[i + 1 : i + 1 + n_ctx] for i in ix])  # [B T]
     return x.to(device), y.to(device)  # [?]
 
 
