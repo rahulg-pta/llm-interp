@@ -28,14 +28,14 @@ shapeSeparator = "space"   # shapes print as [B T D]
 reportShapeCommentStyle = "information"   # comments written with commas show in the editor
 
 # The fork prints tensor shapes with these letters in every file (cfg.n_heads, self.n_heads and
-# n_heads are all nh). A module docstring's `dims:` section, with the same lines, overrides them.
+# n_heads are all H). A module docstring's `dims:` section, with the same lines, overrides them.
 [tool.basedpyright.dims]
 B = "batch_size"  # rows in a batch
 T = "n_ctx"  # context length
 D = "d_model"  # residual stream width
 V = "d_vocab"  # tokens in the vocabulary
-nh = "n_heads"  # attention heads
-dh = "d_head = D/nh"  # head size
+H = "n_heads"  # attention heads
+Dh = "d_head = D/H"  # head size
 M = "d_mlp"  # MLP hidden width
 L = "n_layers"  # transformer blocks
 

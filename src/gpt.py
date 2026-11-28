@@ -1,6 +1,6 @@
 """A GPT: token + position embeddings, then n_layers pre-norm blocks (attention + MLP).
 
-Shape letters (B, T, D, V, nh, dh, M, L): [tool.basedpyright.dims] in pyproject.toml.
+Shape letters (B, T, D, V, H, Dh, M, L): [tool.basedpyright.dims] in pyproject.toml.
 """
 
 from dataclasses import dataclass
@@ -19,7 +19,7 @@ class FlashAttention(nn.Module):
     """Causal self-attention, all heads at once in one fused kernel.
 
     Hook points (nn.Identity, for register_forward_hook): hook_z, each head's output
-    [B, T, nh, dh] before out mixes the heads. W_Q, W_K, W_V, W_O: the weights per head,
+    [B T H Dh] before out mixes the heads. W_Q, W_K, W_V, W_O: the weights per head,
     as TransformerLens shapes them.
     """
 
@@ -36,21 +36,21 @@ class FlashAttention(nn.Module):
         # out: [?]
         q, k, v = rearrange(
             self.qkv(x),
-            'B T (three nh dh) -> three B nh T dh',
+            'B T (three H Dh) -> three B H T Dh',
             three=3,
-            nh=self.n_heads,
+            H=self.n_heads,
         )  # [?]
         z = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # [?]
-        z = self.hook_z(rearrange(z, 'B nh T dh -> B T nh dh'))  # [?]
-        return self.out(rearrange(z, 'B T nh dh -> B T (nh dh)'))  # [?]
+        z = self.hook_z(rearrange(z, 'B H T Dh -> B T H Dh'))  # [?]
+        return self.out(rearrange(z, 'B T H Dh -> B T (H Dh)'))  # [?]
 
     def _qkv_heads(self) -> Tensor:
         # out: [?]
         return rearrange(
             self.qkv.weight,
-            '(three nh dh) D -> three nh D dh',
+            '(three H Dh) D -> three H D Dh',
             three=3,
-            nh=self.n_heads,
+            H=self.n_heads,
         )  # [?]
 
     @property
@@ -76,7 +76,7 @@ class FlashAttention(nn.Module):
         """out(z) = sum over h of z[..., h, :] @ W_O[h], plus out.bias."""
         # out: [?]
         return rearrange(
-            self.out.weight, 'D (nh dh) -> nh dh D', nh=self.n_heads
+            self.out.weight, 'D (H Dh) -> H Dh D', H=self.n_heads
         )  # [?]
 
 
