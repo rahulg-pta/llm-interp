@@ -16,6 +16,8 @@ scratch.py
 prac.ipynb
 rough.ipynb
 practice.ipynb
+test_milestones.py
+ai/
 # training runs (logs, checkpoints) and notebook caches
 runs/
 cache/

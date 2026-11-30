@@ -1,0 +1,134 @@
+"""Read the TinyStories model's activations with torch forward hooks.
+
+C = writes into the residual stream (embed, pos, attn0, mlp0, ...: 2 + 2L). The other
+letters: [tool.basedpyright.dims] in pyproject.toml.
+
+    uv run python src/interp/hooks.py
+"""
+
+from types import SimpleNamespace as namespace
+from typing import Protocol
+
+import torch
+from torch import Tensor
+
+from gpt import GPT
+from logger import latest_run
+from tokenizer import ENDOFTEXT, Tokenizer, tinystories_tokenizer
+from train import load_checkpoint
+
+
+def load_tinystories(device: str = 'cuda') -> tuple[GPT, Tokenizer]:
+    """The newest TinyStories run's best model, in eval mode, with its tokenizer."""
+    return load_checkpoint(latest_run('tinystories'), device), tinystories_tokenizer()
+
+
+def encode(tok: Tokenizer, text: str, device: str = 'cuda') -> Tensor:
+    """text as one row, after an eot: every training window starts at one, so a story
+    without it is off the training distribution."""
+    # out: long[1 T]
+    return torch.tensor([[tok.specials[ENDOFTEXT], *tok.encode(text)]], device=device)
+
+
+def tokens(tok: Tokenizer, idx: Tensor) -> list[str]:
+    """Each token of row idx [T] as its own string, to label positions."""
+    return [tok.decode([i]) for i in idx.tolist()]
+
+
+class Cache(Protocol):  # what run_with_cache returns
+    logits: Tensor  # [B T V]
+    embed: Tensor  # [B T D]
+    pos: Tensor  # [T D]
+    attn: list[Tensor]  # L * [[B T D]]
+    mlp: list[Tensor]  # L * [[B T D]]
+    final: Tensor  # [B T D]
+
+
+@torch.no_grad()
+def run_with_cache(model: GPT, idx: Tensor) -> Cache:
+    """One forward pass, keeping every write into the residual stream."""
+    # idx: long[B T]
+    acts = {}
+
+    def save(name: str):
+        def hook(module, args, out):
+            acts[name] = out
+
+        return hook
+
+    def save_in(module, args):
+        acts['final'] = args[0]
+
+    handles = [
+        model.hook_embed.register_forward_hook(save('embed')),
+        model.hook_pos_embed.register_forward_hook(save('pos')),
+        model.ln_final.register_forward_pre_hook(save_in),
+    ]
+    for i, block in enumerate(model.blocks):
+        handles.append(block.attn.register_forward_hook(save(f'attn{i}')))
+        handles.append(block.mlp.register_forward_hook(save(f'mlp{i}')))
+    try:
+        logits = model(idx)  # [?]
+    finally:
+        for h in handles:
+            h.remove()
+
+    L = model.n_layers
+    return namespace(
+        logits=logits,  # [?]
+        embed=acts['embed'],  # [B T D]
+        pos=acts['pos'],  # [T D]
+        attn=[acts[f'attn{i}'] for i in range(L)],  # L * [[B T D]]
+        mlp=[acts[f'mlp{i}'] for i in range(L)],  # L * [[B T D]]
+        final=acts['final'],  # [B T D], the residual stream entering ln_final
+    )
+
+
+def decompose(cache: Cache) -> namespace:
+    """Every write into the residual stream, in order: embed, pos, attn0, mlp0, ..."""
+    names = ['embed', 'pos']
+    parts = [cache.embed, cache.pos.expand_as(cache.embed)]
+    for i, (a, m) in enumerate(zip(cache.attn, cache.mlp, strict=True)):
+        names += [f'attn{i}', f'mlp{i}']
+        parts += [a, m]
+    return namespace(
+        names=names,
+        stack=torch.stack(parts),  # [C B T D]
+    )
+
+
+def frozen_ln(model: GPT, stack: Tensor, final: Tensor) -> Tensor:
+    """ln_final applied to each write on its own, with the scale of the whole residual
+    final [B T D]: the results add up to ln_final(final) minus its bias. The scale is
+    the one nonlinear step in ln_final, and freezing it makes the rest linear.
+    """
+    # stack: [C B T D]
+    # final: [B T D]
+    # out: [?]
+    ln = model.ln_final
+    std = (final.var(-1, unbiased=False, keepdim=True) + ln.eps).sqrt()  # [?]
+    centered = stack - stack.mean(-1, keepdim=True)  # [?]
+    return centered / std * ln.weight  # [?]
+
+
+if __name__ == '__main__':
+    from nbtools import show
+
+    model, tok = load_tinystories()
+    idx = encode(tok, 'Once upon a time, there was a little')
+    cache = run_with_cache(model, idx)
+    components = decompose(cache)
+    err = (components.stack.sum(0) - cache.final).abs().max()
+    show(
+        idx.shape,
+        components.names,
+        components.stack.shape,
+        f'`max |sum - final|`: {err:.1e}',
+    )
+
+    # through ln_final with its scale frozen, the writes add up to the logits too
+    per_write = frozen_ln(model, components.stack, cache.final) @ model.W_U  # [?]
+    bias = model.ln_final.bias @ model.W_U  # [?]
+    err = (per_write.sum(0) + bias - cache.logits).abs().max()
+    show(per_write.shape, f'`max |sum - logits|`: {err:.1e}')
+    show(f'`prediction`: {tok.decode([int(cache.logits[0, -1].argmax())])!r}')

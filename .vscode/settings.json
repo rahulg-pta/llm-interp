@@ -20,5 +20,13 @@
         "notebook.source.fixAll": "never",
         "notebook.source.organizeImports": "explicit"
     },
-    "rgsk.redundantShapes.enabled": true
+    "rgsk.redundantShapes.enabled": true,
+    // Testing panel + run buttons in the gutter
+    "python.testing.pytestEnabled": true,
+    "python.testing.unittestEnabled": false,
+    "python.testing.pytestArgs": [
+        "src",
+        // don't swallow print() from passing tests
+        "-rP"
+    ],
 }

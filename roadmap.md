@@ -2,6 +2,11 @@
 
 ## Syllabus (simplest first)
 
+Lectures live in `src/interp/`: code shared between lectures in `.py` files (`hooks.py`: load the
+model, `run_with_cache`, `decompose`), each lecture a notebook (`01_residual.ipynb`, ...). `uv sync`
+installs the project editable, which puts `src/` on `sys.path`: `gpt`, `train`, `interp.hooks`
+import from any file or notebook.
+
 1. **The residual stream is a sum.** Every layer adds to one shared vector, so the final logits are
    the sum of each layer's contributions. This one idea makes everything else possible.
 2. **Logit lens.** Unembed the residual stream after each layer: at what depth does the model
