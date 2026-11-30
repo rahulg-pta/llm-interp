@@ -71,7 +71,7 @@ def batch_loss(model: GPT, x: Tensor, y: Tensor) -> Tensor:
     # x: long[B T]
     # y: long[B T]
     with torch.autocast('cuda', dtype=torch.bfloat16):
-        logits = model(x)  # [?]
+        logits = model(x)  # [B T V]
     return F.cross_entropy(logits.float().flatten(0, 1), y.flatten())
 
 
@@ -255,10 +255,10 @@ def generate(
     rare token, and the story derails from there; 0.8 and 0.95 keep it on track.
     """
     # idx: long[B T]
-    # out: [?]
+    # out: long[B T+n_new]
     for _ in range(n_new):
-        logits = model(idx[:, -model.n_ctx :])[:, -1] / temperature  # [?]
-        probs = F.softmax(logits, dim=-1)  # [?]
+        logits = model(idx[:, -model.n_ctx :])[:, -1] / temperature  # [B V]
+        probs = F.softmax(logits, dim=-1)  # [B V]
         if top_p is not None:
             p, order = probs.sort(dim=-1, descending=True)
             # keep a token while the ones before it sum to under top_p: the top one

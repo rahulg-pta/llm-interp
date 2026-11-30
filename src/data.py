@@ -175,9 +175,9 @@ def get_batch(
     each window begins at one of them.
     """
     # d: long[N]
-    # out: x, y [?]
+    # out: x, y each long[B T]
     if starts is None:
-        ix = torch.randint(len(d) - n_ctx, (batch_size,))  # [?]
+        ix = torch.randint(len(d) - n_ctx, (batch_size,))  # long[B]
     else:
         ix = starts[torch.randint(len(starts), (batch_size,))]
         # the last few stories have no full window after them: pull it back
@@ -185,7 +185,7 @@ def get_batch(
     x = torch.stack([d[i : i + n_ctx] for i in ix])  # [B T]
     y = torch.stack([d[i + 1 : i + 1 + n_ctx] for i in ix])  # [B T]
     # long, whatever d holds (TinyStories is uint16 on disk)
-    return x.to(device).long(), y.to(device).long()  # [?]
+    return x.to(device).long(), y.to(device).long()  # each long[B T]
 
 
 if __name__ == '__main__':

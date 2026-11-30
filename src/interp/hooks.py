@@ -68,14 +68,14 @@ def run_with_cache(model: GPT, idx: Tensor) -> Cache:
         handles.append(block.attn.register_forward_hook(save(f'attn{i}')))
         handles.append(block.mlp.register_forward_hook(save(f'mlp{i}')))
     try:
-        logits = model(idx)  # [?]
+        logits = model(idx)  # [B T V]
     finally:
         for h in handles:
             h.remove()
 
     L = model.n_layers
     return namespace(
-        logits=logits,  # [?]
+        logits=logits,  # [B T V]
         embed=acts['embed'],  # [B T D]
         pos=acts['pos'],  # [T D]
         attn=[acts[f'attn{i}'] for i in range(L)],  # L * [[B T D]]
@@ -104,11 +104,11 @@ def frozen_ln(model: GPT, stack: Tensor, final: Tensor) -> Tensor:
     """
     # stack: [C B T D]
     # final: [B T D]
-    # out: [?]
+    # out: [C B T D]
     ln = model.ln_final
-    std = (final.var(-1, unbiased=False, keepdim=True) + ln.eps).sqrt()  # [?]
-    centered = stack - stack.mean(-1, keepdim=True)  # [?]
-    return centered / std * ln.weight  # [?]
+    std = (final.var(-1, unbiased=False, keepdim=True) + ln.eps).sqrt()  # [B T 1]
+    centered = stack - stack.mean(-1, keepdim=True)  # [C B T D]
+    return centered / std * ln.weight  # [C B T D]
 
 
 if __name__ == '__main__':
@@ -127,8 +127,8 @@ if __name__ == '__main__':
     )
 
     # through ln_final with its scale frozen, the writes add up to the logits too
-    per_write = frozen_ln(model, components.stack, cache.final) @ model.W_U  # [?]
-    bias = model.ln_final.bias @ model.W_U  # [?]
+    per_write = frozen_ln(model, components.stack, cache.final) @ model.W_U  # [C B T V]
+    bias = model.ln_final.bias @ model.W_U  # [V]
     err = (per_write.sum(0) + bias - cache.logits).abs().max()
     show(per_write.shape, f'`max |sum - logits|`: {err:.1e}')
     show(f'`prediction`: {tok.decode([int(cache.logits[0, -1].argmax())])!r}')

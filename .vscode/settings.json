@@ -9,7 +9,9 @@
         "editor.formatOnSave": true,
         "editor.codeActionsOnSave": {
             "source.fixAll": "never",
-            "source.organizeImports.ruff": "explicit"
+            "source.organizeImports.ruff": "explicit",
+            // write out the shapes of `# [?]` markers (my-vscode-extension, basedpyright fork)
+            "source.fillShapes": "explicit"
         }
     },
     // the same for notebooks, whole-notebook (an import used in a later cell stays), whatever the
@@ -18,9 +20,10 @@
     "notebook.formatOnSave.enabled": true,
     "notebook.codeActionsOnSave": {
         "notebook.source.fixAll": "never",
-        "notebook.source.organizeImports": "explicit"
+        "notebook.source.organizeImports": "explicit",
+        // per cell: the `# [?]` markers' shapes
+        "source.fillShapes": "explicit"
     },
-    "rgsk.redundantShapes.enabled": true,
     // Testing panel + run buttons in the gutter
     "python.testing.pytestEnabled": true,
     "python.testing.unittestEnabled": false,

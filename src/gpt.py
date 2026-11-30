@@ -33,49 +33,51 @@ class FlashAttention(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         # x: [B T D]
-        # out: [?]
+        # out: [B T D]
         q, k, v = rearrange(
             self.qkv(x),
             'B T (three H Dh) -> three B H T Dh',
             three=3,
             H=self.n_heads,
-        )  # [?]
-        z = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # [?]
-        z = self.hook_z(rearrange(z, 'B H T Dh -> B T H Dh'))  # [?]
-        return self.out(rearrange(z, 'B T H Dh -> B T (H Dh)'))  # [?]
+        )  # each [B H T Dh]
+        z = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # [B H T Dh]
+        z = self.hook_z(rearrange(z, 'B H T Dh -> B T H Dh'))  # [B T H Dh]
+        return self.out(rearrange(z, 'B T H Dh -> B T (H Dh)'))  # [B T D]
 
     def _qkv_heads(self) -> Tensor:
-        # out: [?]
+        # out: [3 H D Dh]
         return rearrange(
             self.qkv.weight,
             '(three H Dh) D -> three H D Dh',
             three=3,
             H=self.n_heads,
-        )  # [?]
+        )  # [3 H D Dh]
 
     @property
     def W_Q(self) -> Tensor:
         """q = x @ W_Q[h] for head h."""
-        # out: [?]
-        return self._qkv_heads()[0]  # [?]
+        # out: [H D Dh]
+        return self._qkv_heads()[0]  # [H D Dh]
 
     @property
     def W_K(self) -> Tensor:
         """k = x @ W_K[h] for head h."""
-        # out: [?]
-        return self._qkv_heads()[1]  # [?]
+        # out: [H D Dh]
+        return self._qkv_heads()[1]  # [H D Dh]
 
     @property
     def W_V(self) -> Tensor:
         """v = x @ W_V[h] for head h."""
-        # out: [?]
-        return self._qkv_heads()[2]  # [?]
+        # out: [H D Dh]
+        return self._qkv_heads()[2]  # [H D Dh]
 
     @property
     def W_O(self) -> Tensor:
         """out(z) = sum over h of z[..., h, :] @ W_O[h], plus out.bias."""
-        # out: [?]
-        return rearrange(self.out.weight, 'D (H Dh) -> H Dh D', H=self.n_heads)  # [?]
+        # out: [H Dh D]
+        return rearrange(
+            self.out.weight, 'D (H Dh) -> H Dh D', H=self.n_heads
+        )  # [H Dh D]
 
 
 class MLP(nn.Module):
@@ -88,18 +90,18 @@ class MLP(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         # x: [B T D]
-        # out: [?]
-        return self.fc_out(F.relu(self.fc_in(x)))  # [?]
+        # out: [B T D]
+        return self.fc_out(F.relu(self.fc_in(x)))  # [B T D]
 
     @property
     def W_in(self) -> Tensor:
-        # out: [?]
-        return self.fc_in.weight.T  # [?]
+        # out: [D M]
+        return self.fc_in.weight.T  # [D M]
 
     @property
     def W_out(self) -> Tensor:
-        # out: [?]
-        return self.fc_out.weight.T  # [?]
+        # out: [M D]
+        return self.fc_out.weight.T  # [M D]
 
 
 class Block(nn.Module):
@@ -121,11 +123,11 @@ class Block(nn.Module):
 
     def forward(self, resid_pre: Tensor) -> Tensor:
         # resid_pre: [B T D]
-        # out: [?]
+        # out: [B T D]
         resid_pre = self.hook_resid_pre(resid_pre)
         resid_mid = self.hook_resid_mid(resid_pre + self.attn(self.ln1(resid_pre)))
         resid_post = self.hook_resid_post(resid_mid + self.mlp(self.ln2(resid_mid)))
-        return resid_post  # [?]
+        return resid_post  # [B T D]
 
 
 @dataclass
@@ -191,31 +193,31 @@ class GPT(nn.Module):
 
     def forward(self, idx: Tensor) -> Tensor:
         # idx: long[B T]
-        # out: [?]
+        # out: [B T V]
         B, T = idx.shape
-        embed = self.hook_embed(self.embed(idx))  # [?]
+        embed = self.hook_embed(self.embed(idx))  # [B T D]
         pos = self.hook_pos_embed(
             self.pos_embed(torch.arange(T, device=idx.device))
-        )  # [?]
-        resid = embed + pos  # [?]
+        )  # [T D]
+        resid = embed + pos  # [B T D]
         for block in self.blocks:
             resid = block(resid)
-        return self.unembed(self.ln_final(resid))  # [?]
+        return self.unembed(self.ln_final(resid))  # [B T V]
 
     @property
     def W_E(self) -> Tensor:
-        # out: [?]
-        return self.embed.weight  # [?]
+        # out: [V D]
+        return self.embed.weight  # [V D]
 
     @property
     def W_pos(self) -> Tensor:
-        # out: [?]
-        return self.pos_embed.weight  # [?]
+        # out: [T D]
+        return self.pos_embed.weight  # [T D]
 
     @property
     def W_U(self) -> Tensor:
-        # out: [?]
-        return self.unembed.weight.T  # [?]
+        # out: [D V]
+        return self.unembed.weight.T  # [D V]
 
 
 if __name__ == '__main__':
