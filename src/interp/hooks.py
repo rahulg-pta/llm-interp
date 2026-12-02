@@ -144,6 +144,33 @@ def logit_lens(model: GPT, resid: Tensor) -> Tensor:
     return model.unembed(model.ln_final(resid))
 
 
+def resid_pre(cache: Cache, layer: int) -> Tensor:
+    """The residual stream entering block layer, rebuilt from the writes before it."""
+    # out: [B T D]
+    resid = cache.embed + cache.pos  # [B T D]
+    for a, m in zip(cache.attn[:layer], cache.mlp[:layer], strict=True):
+        resid = resid + a + m
+    return resid  # [B T D]
+
+
+def attention_pattern(model: GPT, cache: Cache, layer: int) -> Tensor:
+    """How much each head of one layer attends from each query position (row, summing
+    to 1) to each key position: softmax(q k / sqrt(Dh)), causal. The fused kernel never
+    builds it, so it is rebuilt from ln1 of the residual entering the block; pattern @ v
+    gives back cache.z."""
+    # out: [B H T T]
+    attn = model.blocks[layer].attn
+    x = model.blocks[layer].ln1(resid_pre(cache, layer))  # [B T D]
+    q = einsum(x, attn.W_Q, 'B T D, H D Dh -> B H T Dh')
+    k = einsum(x, attn.W_K, 'B T D, H D Dh -> B H T Dh')
+    scores = einsum(q, k, 'B H Tq Dh, B H Tk Dh -> B H Tq Tk') / q.shape[-1] ** 0.5
+    T = scores.shape[-1]
+    future = torch.ones(T, T, dtype=torch.bool, device=scores.device).triu(
+        1
+    )  # bool[T T]
+    return scores.masked_fill(future, float('-inf')).softmax(-1)  # [B H T T]
+
+
 def frozen_ln(model: GPT, stack: Tensor, final: Tensor) -> Tensor:
     """ln_final applied to each write on its own, with the scale of the whole residual
     final [B T D]: the results add up to ln_final(final) minus its bias. The scale is

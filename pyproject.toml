@@ -30,7 +30,7 @@ dev = [
 typeCheckingMode = "off"
 strictListInference = true   # also strictSetInference / strictDictionaryInference if wanted
 shapeSeparator = "space"   # shapes print as [B T D]
-reportShapeCommentStyle = "information"   # comments written with commas show in the editor
+# reportShapeCommentStyle = "information"   # comments written with commas show in the editor
 
 # The fork prints tensor shapes with these letters in every file (cfg.n_heads, self.n_heads and
 # n_heads are all H). A module docstring's `dims:` section, with the same lines, overrides them.
