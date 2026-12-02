@@ -10,6 +10,7 @@ from types import SimpleNamespace as namespace
 from typing import Protocol
 
 import torch
+from einops import einsum
 from torch import Tensor
 
 from gpt import GPT
@@ -41,6 +42,7 @@ class Cache(Protocol):  # what run_with_cache returns
     pos: Tensor  # [T D]
     attn: list[Tensor]  # L * [[B T D]]
     mlp: list[Tensor]  # L * [[B T D]]
+    z: list[Tensor]  # L * [[B T H Dh]], each head's output before attn.out mixes them
     final: Tensor  # [B T D]
 
 
@@ -67,6 +69,7 @@ def run_with_cache(model: GPT, idx: Tensor) -> Cache:
     for i, block in enumerate(model.blocks):
         handles.append(block.attn.register_forward_hook(save(f'attn{i}')))
         handles.append(block.mlp.register_forward_hook(save(f'mlp{i}')))
+        handles.append(block.attn.hook_z.register_forward_hook(save(f'z{i}')))
     try:
         logits = model(idx)  # [B T V]
     finally:
@@ -80,6 +83,7 @@ def run_with_cache(model: GPT, idx: Tensor) -> Cache:
         pos=acts['pos'],  # [T D]
         attn=[acts[f'attn{i}'] for i in range(L)],  # L * [[B T D]]
         mlp=[acts[f'mlp{i}'] for i in range(L)],  # L * [[B T D]]
+        z=[acts[f'z{i}'] for i in range(L)],  # L * [[B T H Dh]]
         final=acts['final'],  # [B T D], the residual stream entering ln_final
     )
 
@@ -91,6 +95,29 @@ def decompose(cache: Cache) -> namespace:
     for i, (a, m) in enumerate(zip(cache.attn, cache.mlp, strict=True)):
         names += [f'attn{i}', f'mlp{i}']
         parts += [a, m]
+    return namespace(
+        names=names,
+        stack=torch.stack(parts),  # [C B T D]
+    )
+
+
+def head_writes(model: GPT, cache: Cache, layer: int) -> Tensor:
+    """What each head of one layer adds to the residual stream: z[h] @ W_O[h]. They sum
+    to that layer's attn output minus attn.out.bias."""
+    # out: [B T H D]
+    attn = model.blocks[layer].attn
+    return einsum(cache.z[layer], attn.W_O, 'B T H Dh, H Dh D -> B T H D')  # [B T H D]
+
+
+def decompose_heads(model: GPT, cache: Cache) -> namespace:
+    """decompose with every attn split into its heads (L0H0, ...) and its bias (b0):
+    embed, pos, then per layer L{i}H0..L{i}H{H-1}, b{i}, mlp{i}."""
+    names = ['embed', 'pos']
+    parts = [cache.embed, cache.pos.expand_as(cache.embed)]
+    for i, m in enumerate(cache.mlp):
+        heads = head_writes(model, cache, i)  # [B T H D]
+        names += [f'L{i}H{h}' for h in range(heads.shape[2])] + [f'b{i}', f'mlp{i}']
+        parts += [*heads.unbind(2), model.blocks[i].attn.out.bias.expand_as(m), m]
     return namespace(
         names=names,
         stack=torch.stack(parts),  # [C B T D]
