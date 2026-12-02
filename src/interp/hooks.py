@@ -97,6 +97,26 @@ def decompose(cache: Cache) -> namespace:
     )
 
 
+def accumulated_resid(cache: Cache) -> Tensor:
+    """The residual stream before block 0 (embed + pos) and after each block: L + 1
+    partial sums of the writes, the last one final."""
+    # out: [L+1 B T D]
+    resid = cache.embed + cache.pos  # [B T D]
+    out = [resid]
+    for a, m in zip(cache.attn, cache.mlp, strict=True):
+        resid = resid + a + m
+        out.append(resid)
+    return torch.stack(out)  # [L+1 B T D]
+
+
+def logit_lens(model: GPT, resid: Tensor) -> Tensor:
+    """What the model would predict if resid went straight to ln_final and unembed:
+    the full ln_final, with resid's own scale (not frozen as in frozen_ln)."""
+    # resid: [... D]
+    # out: [... V]
+    return model.unembed(model.ln_final(resid))
+
+
 def frozen_ln(model: GPT, stack: Tensor, final: Tensor) -> Tensor:
     """ln_final applied to each write on its own, with the scale of the whole residual
     final [B T D]: the results add up to ln_final(final) minus its bias. The scale is
