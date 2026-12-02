@@ -6,6 +6,8 @@ letters: [tool.basedpyright.dims] in pyproject.toml.
     uv run python src/interp/hooks.py
 """
 
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from types import SimpleNamespace as namespace
 from typing import Protocol
 
@@ -169,6 +171,35 @@ def attention_pattern(model: GPT, cache: Cache, layer: int) -> Tensor:
         1
     )  # bool[T T]
     return scores.masked_fill(future, float('-inf')).softmax(-1)  # [B H T T]
+
+
+@contextmanager
+def ablate_heads(
+    model: GPT,
+    heads: Sequence[tuple[int, int]],
+    means: Sequence[Tensor] | None = None,
+) -> Generator[None]:
+    """Inside the block, each (layer, head) in heads outputs means[layer][..., head, :]
+    instead of its own z: zero with means None. means[layer] is [T H Dh] (a mean per
+    position) or [H Dh]; anything run_with_cache catches is after the ablation."""
+    handles = []
+    for layer in sorted({layer for layer, _ in heads}):
+        hs = [h for at, h in heads if at == layer]
+
+        def hook(
+            module, args, z: Tensor, layer: int = layer, hs: list[int] = hs
+        ) -> Tensor:
+            # z: [B T H Dh]
+            z = z.clone()
+            z[:, :, hs] = 0.0 if means is None else means[layer][..., hs, :]
+            return z
+
+        handles.append(model.blocks[layer].attn.hook_z.register_forward_hook(hook))
+    try:
+        yield
+    finally:
+        for h in handles:
+            h.remove()
 
 
 def frozen_ln(model: GPT, stack: Tensor, final: Tensor) -> Tensor:
