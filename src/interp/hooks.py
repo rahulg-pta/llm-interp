@@ -13,7 +13,7 @@ from typing import Protocol
 
 import torch
 from einops import einsum
-from torch import Tensor
+from torch import Tensor, nn
 
 from gpt import GPT
 from logger import latest_run
@@ -195,6 +195,30 @@ def ablate_heads(
             return z
 
         handles.append(model.blocks[layer].attn.hook_z.register_forward_hook(hook))
+    try:
+        yield
+    finally:
+        for h in handles:
+            h.remove()
+
+
+@contextmanager
+def patch_acts(*patches: tuple[nn.Module, Tensor, tuple]) -> Generator[None]:
+    """Inside the block, each (module, value, at) makes the module's output equal
+    value[at] at index `at` and leaves the rest alone. value is the same module's output
+    on another prompt: (model.blocks[3].attn, clean.attn[3], np.s_[:, 9]) is layer 3's
+    attention write at position 9, taken from the clean run."""
+    handles = []
+    for module, value, at in patches:
+
+        def hook(
+            module, args, out: Tensor, value: Tensor = value, at: tuple = at
+        ) -> Tensor:
+            out = out.clone()
+            out[at] = value[at]
+            return out
+
+        handles.append(module.register_forward_hook(hook))
     try:
         yield
     finally:
