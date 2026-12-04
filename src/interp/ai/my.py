@@ -2,6 +2,7 @@ from types import SimpleNamespace as namespace
 from typing import Protocol
 
 import torch
+from einops import einsum
 from torch import Tensor, nn
 
 from gpt import GPT
@@ -49,6 +50,7 @@ class Cache(Protocol):  # what run_with_cache returns
     pos: Tensor  # [T D]
     attn: list[Tensor]  # L * [[B T D]]
     mlp: list[Tensor]  # L * [[B T D]]
+    z: list[Tensor]  # L * [[B T H Dh]], each head's output before attn.out mixes them
     final: Tensor  # [B T D]
 
 
@@ -72,6 +74,7 @@ def run_with_cache(model: GPT, idx: Tensor) -> Cache:
     for i, block in enumerate(model.blocks):
         handles.append(block.attn.register_forward_hook(save(f'attn{i}')))
         handles.append(block.mlp.register_forward_hook(save(f'mlp{i}')))
+        handles.append(block.attn.hook_z.register_forward_hook(save(f'z{i}')))
     try:
         logits = model(idx)  # [B T V]
     finally:
@@ -85,6 +88,7 @@ def run_with_cache(model: GPT, idx: Tensor) -> Cache:
         pos=acts['pos'],  # [T D]
         attn=[acts[f'attn{i}'] for i in range(L)],  # L * [[B T D]]
         mlp=[acts[f'mlp{i}'] for i in range(L)],  # L * [[B T D]]
+        z=[acts[f'z{i}'] for i in range(L)],  # L * [[B T H Dh]]
         final=acts['final'],  # [B T D], the residual stream entering ln_final
     )
 
@@ -204,6 +208,86 @@ def loss_drops(model: GPT, cache: Cache, y: Tensor) -> Tensor:
     )  # pos, attn0, mlp0, ...
     drop = -loss.diff()  # [2*L], how much each write lowers the loss
     return drop  # [2*L]
+
+
+@torch.no_grad()
+def head_writes(model: GPT, cache: Cache, layer: int) -> Tensor:
+    """What each head of one layer adds to the residual stream: z[h] @ W_O[h]. They sum
+    to that layer's attn output minus attn.out.bias."""
+    # out: [B T H D]
+    attn = model.blocks[layer].attn
+    return einsum(cache.z[layer], attn.W_O, 'B T H Dh, H Dh D -> B T H D')  # [B T H D]
+
+
+@torch.no_grad()
+def decompose_heads(model: GPT, cache: Cache) -> namespace:
+    """decompose with every attn split into its heads (L0H0, ...) and its bias (b0):
+    embed, pos, then per layer L{i}H0..L{i}H{H-1}, b{i}, mlp{i}."""
+    names = ['embed', 'pos']
+    parts = [cache.embed, cache.pos.expand_as(cache.embed)]
+    for l, mlp in enumerate(cache.mlp):
+        heads = head_writes(model, cache, l)  # [B T H D]
+        names += [f'L{l}H{h}' for h in range(heads.shape[2])] + [f'b{l}', f'mlp{l}']
+        parts += [*heads.unbind(2), model.blocks[l].attn.out.bias.expand_as(mlp), mlp]
+    return namespace(
+        names=names,
+        stack=torch.stack(parts),  # [C B T D]
+    )
+
+
+@torch.no_grad()
+def dla(model: GPT, cache: Cache, right: Tensor, wrong: Tensor) -> Tensor:
+    """Each write's share of logit(right) - logit(wrong) at the last position."""
+    # right, wrong: long[B], one token id per prompt
+    # out: [C B]
+    comps = decompose_heads(model, cache)
+    stack = frozen_ln(model, comps.stack[:, :, -1:], cache.final[:, -1:])[
+        :, :, 0
+    ]  # [C B D]
+    direction = (model.W_U[:, right] - model.W_U[:, wrong]).T  # [B D]
+    return (stack * direction).sum(-1)  # [C B]
+
+
+def name_id(tok: Tokenizer, name: str) -> int:
+    ids = tok.encode(' ' + name)
+    assert len(ids) == 1, f'{name!r} is {len(ids)} tokens'
+    return ids[0]
+
+
+def name_dla(
+    model: GPT, tok: Tokenizer, templates: list[str], pairs: list[tuple[str, str]]
+) -> namespace:
+    """dla on every template filled with every (A, B) pair: all pairs of the first
+    template, then all pairs of the second, ..."""
+    # K templates, B pairs, N=K*B
+    # shares: [C N], on cpu
+    # diffs: [N], on cpu, the model's logit(A) - logit(B)
+    per_template = []  # [[C B]]
+    diffs = []  # [[B]]
+    for template in templates:
+        idx = torch.cat(
+            [encode(tok, template.format(A=a, B=b)) for a, b in pairs]
+        )  # long[B T]
+        right = torch.tensor(
+            [name_id(tok, a) for a, _ in pairs], device=idx.device
+        )  # long[B]
+        wrong = torch.tensor(
+            [name_id(tok, b) for _, b in pairs], device=idx.device
+        )  # long[B]
+        cache = run_with_cache(model, idx)
+        last = cache.logits[:, -1]  # [B V]
+        diffs.append(
+            (last.gather(-1, right[:, None]) - last.gather(-1, wrong[:, None]))[
+                :, 0
+            ]  # [B]
+        )
+        per_template.append(
+            dla(model, cache, right, wrong)  # [C B]
+        )
+    return namespace(
+        shares=torch.cat(per_template, 1).cpu(),  # [C N]
+        diffs=torch.cat(diffs).cpu(),  # [N]
+    )
 
 
 if __name__ == '__main__':
