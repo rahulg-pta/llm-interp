@@ -22,6 +22,11 @@ def encode(tok: Tokenizer, text: str, device='cuda') -> Tensor:
     return torch.tensor([[tok.specials[ENDOFTEXT], *tok.encode(text)]], device=device)
 
 
+def tokens(tok: Tokenizer, idx: Tensor) -> list[str]:
+    """Each token of row idx [T] as its own string, to label positions."""
+    return [tok.decode([i]) for i in idx.tolist()]
+
+
 @torch.no_grad()
 def get_act(model: GPT, module: nn.Module, idx: Tensor) -> Tensor:
     """module's output during one forward pass of model on idx"""
@@ -140,6 +145,65 @@ def frozen_ln(model: GPT, stack: Tensor, final: Tensor) -> Tensor:
     std = (final.var(-1, unbiased=False, keepdim=True) + ln.eps).sqrt()  # [B T 1]
     centered = stack - stack.mean(-1, keepdim=True)  # [C B T D]
     return centered / std * ln.weight  # [C B T D]
+
+
+def accumulated_resid(cache: Cache) -> Tensor:
+    """The residual stream before block 0 (embed + pos) and after each block: L + 1
+    partial sums of the writes, the last one final."""
+    # out: [L+1 B T D]
+    resid = cache.embed + cache.pos  # [B T D]
+    out = [resid]
+    for a, m in zip(cache.attn, cache.mlp, strict=True):
+        resid = resid + a + m
+        out.append(resid)
+    return torch.stack(out)  # [L+1 B T D]
+
+
+@torch.no_grad()
+def logit_lens(model: GPT, resid: Tensor) -> Tensor:
+    """What the model would predict if resid went straight to ln_final and unembed:
+    the full ln_final, with resid's own scale (not frozen as in frozen_ln)."""
+    # resid: [... D]
+    # out: [... V]
+    return model.unembed(model.ln_final(resid))  # [... V]
+
+
+from typing import NamedTuple
+
+
+class LensStats(NamedTuple):
+    loss: float
+    agree: float
+    kl: float
+
+
+def lens_stats(model: GPT, resid: Tensor, logits: Tensor, y: Tensor) -> LensStats:
+    """One depth's loss, agreement with the final top-1, and KL(final || lens),
+    each averaged over all positions."""
+    # resid: [B T D], the residual stream at one depth
+    # logits: [B T V], the full model's
+    # y: long[B T], the real next tokens
+    lp = logit_lens(model, resid).log_softmax(-1)  # [B T V]
+    final_lp = logits.log_softmax(-1)  # [B T V]
+    loss = -lp.gather(-1, y[..., None]).mean()
+    agree = (lp.argmax(-1) == final_lp.argmax(-1)).float().mean()
+    kl = (final_lp.exp() * (final_lp - lp)).sum(-1).mean()
+    return LensStats(loss.item(), agree.item(), kl.item())
+
+
+def loss_drops(model: GPT, cache: Cache, y: Tensor) -> Tensor:
+    """How much each attn and mlp write lowers the lens's loss, in order:
+    attn0, mlp0, attn1, ..."""
+    # y: long[B T], the real next tokens
+    # out: [2*L], on cpu
+
+    components = decompose(cache)
+    partial = components.stack.cumsum(0)  # [C B T D]
+    loss = torch.tensor(
+        [lens_stats(model, r, cache.logits, y).loss for r in partial[1:]]
+    )  # pos, attn0, mlp0, ...
+    drop = -loss.diff()  # [2*L], how much each write lowers the loss
+    return drop  # [2*L]
 
 
 if __name__ == '__main__':
