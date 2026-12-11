@@ -21,15 +21,22 @@ class FlashAttention(nn.Module):
     Hook points (nn.Identity, for register_forward_hook): hook_z, each head's output
     [B T H Dh] before out mixes the heads. W_Q, W_K, W_V, W_O: the weights per head,
     as TransformerLens shapes them.
+
+    qk_norm: RMSNorm each head's q and k (a learned gain per dim) before the dot
+    product, so attention logits stay bounded however large W_Q and W_K grow. Then
+    q = q_norm(x @ W_Q[h]), not x @ W_Q[h].
     """
 
-    def __init__(self, *, d_model: int, n_heads: int):
+    def __init__(self, *, d_model: int, n_heads: int, qk_norm: bool = False):
         super().__init__()
         assert d_model % n_heads == 0, 'd_model must divide by n_heads'
         self.n_heads = n_heads
         self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
         self.out = ResidualProj(d_model, d_model)
         self.hook_z = nn.Identity()
+        d_head = d_model // n_heads
+        self.q_norm = nn.RMSNorm(d_head) if qk_norm else None
+        self.k_norm = nn.RMSNorm(d_head) if qk_norm else None
 
     def forward(self, x: Tensor) -> Tensor:
         # x: [B T D]
@@ -40,6 +47,8 @@ class FlashAttention(nn.Module):
             three=3,
             H=self.n_heads,
         )  # each [B H T Dh]
+        if self.q_norm is not None and self.k_norm is not None:
+            q, k = self.q_norm(q), self.k_norm(k)  # each [B H T Dh]
         z = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # [B H T Dh]
         z = self.hook_z(rearrange(z, 'B H T Dh -> B T H Dh'))  # [B T H Dh]
         return self.out(rearrange(z, 'B T H Dh -> B T (H Dh)'))  # [B T D]
@@ -81,17 +90,24 @@ class FlashAttention(nn.Module):
 
 
 class MLP(nn.Module):
-    """fc_in, ReLU, fc_out. W_in, W_out: the weights as TransformerLens shapes them."""
+    """fc_in, ReLU (act 'relu2': ReLU squared), fc_out. W_in, W_out: the weights as
+    TransformerLens shapes them.
+    """
 
-    def __init__(self, *, d_model: int, d_mlp: int):
+    def __init__(self, *, d_model: int, d_mlp: int, act: str = 'relu'):
         super().__init__()
+        assert act in ('relu', 'relu2'), act
+        self.act = act
         self.fc_in = nn.Linear(d_model, d_mlp)
         self.fc_out = ResidualProj(d_mlp, d_model)
 
     def forward(self, x: Tensor) -> Tensor:
         # x: [B T D]
         # out: [B T D]
-        return self.fc_out(F.relu(self.fc_in(x)))  # [B T D]
+        h = F.relu(self.fc_in(x))  # [B T M]
+        if self.act == 'relu2':
+            h = h.square()  # [B T M]
+        return self.fc_out(h)  # [B T D]
 
     @property
     def W_in(self) -> Tensor:
@@ -111,12 +127,20 @@ class Block(nn.Module):
     Hook points: hook_resid_pre, hook_resid_mid, hook_resid_post, each [B, T, D].
     """
 
-    def __init__(self, *, d_model: int, n_heads: int, d_mlp: int):
+    def __init__(
+        self,
+        *,
+        d_model: int,
+        n_heads: int,
+        d_mlp: int,
+        qk_norm: bool = False,
+        mlp_act: str = 'relu',
+    ):
         super().__init__()
         self.ln1 = nn.LayerNorm(d_model)
         self.ln2 = nn.LayerNorm(d_model)
-        self.attn = FlashAttention(d_model=d_model, n_heads=n_heads)
-        self.mlp = MLP(d_model=d_model, d_mlp=d_mlp)
+        self.attn = FlashAttention(d_model=d_model, n_heads=n_heads, qk_norm=qk_norm)
+        self.mlp = MLP(d_model=d_model, d_mlp=d_mlp, act=mlp_act)
         self.hook_resid_pre = nn.Identity()
         self.hook_resid_mid = nn.Identity()
         self.hook_resid_post = nn.Identity()
@@ -141,6 +165,11 @@ class GPTConfig:
     # more cleanly (direct logit attribution, logit lens). True: checkpoints saved
     # before this field load as they were trained
     tie_embed: bool = True
+    # RMSNorm on each head's q and k (FlashAttention): trains stably at higher learning
+    # rates. False: checkpoints saved before this field load as they were trained
+    qk_norm: bool = False
+    # the MLP's activation: 'relu', or 'relu2' (ReLU squared: sharper, still sparse)
+    mlp_act: str = 'relu'
 
     @property
     def d_head(self) -> int:
@@ -167,7 +196,13 @@ class GPT(nn.Module):
         self.pos_embed = nn.Embedding(cfg.n_ctx, cfg.d_model)
         self.blocks = nn.ModuleList(
             [
-                Block(d_model=cfg.d_model, n_heads=cfg.n_heads, d_mlp=cfg.d_mlp)
+                Block(
+                    d_model=cfg.d_model,
+                    n_heads=cfg.n_heads,
+                    d_mlp=cfg.d_mlp,
+                    qk_norm=cfg.qk_norm,
+                    mlp_act=cfg.mlp_act,
+                )
                 for _ in range(cfg.n_layers)
             ]
         )
