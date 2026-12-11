@@ -578,6 +578,248 @@ prac.ipynb.
 So a 171M run with a 42% decay: 153 s of training ($0.17) + ≈ $0.02–0.03 overhead ≈ **$0.19–0.20**.
 ~$0.31. Raw: [2026-12-11_decay.jsonl](speedrun/results/2026-12-11_decay.jsonl).
 
+### 2026-12-11: document masking (H100 80GB HBM3, one container, 49M tokens, U-net recipe)
+
+Question: windows hold 2–3 stories and tokens attend across them. Does attention limited to
+a token's own story (FlexAttention with a same-story causal block mask, `GPTConfig.doc_sep`,
+variant `docmask`) lower the loss per token? Checked first: one story per window gives the
+same output as plain causal (1e-6); with several, each story's output equals that story run
+alone (6e-6; RoPE makes every story start fresh).
+
+`R=wsd+relu2+rope+unet; uv run modal run src/speedrun/sweep.py::sweep --lrs 0.04 --qk-norm --muon --variants $R,$R+docmask`
+
+| variant | 12M | 25M | 37M | 49M (val 800) | ms/step | to step 10 |
+|---|---|---|---|---|---|---|
+| U-net recipe | 2.063 | 1.839 | 1.723 | 1.5351 | 14.69 | 8.9 s (cached) |
+| + doc masking | 2.041 | 1.838 | 1.723 | 1.5333 | 15.63 | 31.6 s (new kernels) |
+
+- **No gain: −0.002 (noise) for +6.4% per step. Drop it** for the speedrun. The model learns to
+  ignore earlier stories on its own (the eot token is an easy signal); it's ahead early
+  (−0.022 at 12M) and level by 25M. Keep it in gpt.py (off by default) for interp: a masked
+  model's stories are independent examples.
+- The reference reproduced exactly (1.5351 vs 1.535 in the tricks run).
+
+~$0.17. Raw: [2026-12-11_docmask.jsonl](speedrun/results/2026-12-11_docmask.jsonl).
+
+### 2026-12-11: FP8 matmuls (RTX 4060, local, $0)
+
+Question: FP8 tensor cores multiply twice as fast as bf16. Does an FP8 Linear
+([fp8.py](speedrun/fp8.py): `torch._scaled_mm`, per-tensor dynamic scaling, e4m3 forward,
+e5m2 gradients) make a step cheaper? The 4060 (Ada, sm_89) has FP8 too, so checked there first.
+Its error against bf16: 4% on the output, 6% on the gradients (the usual FP8 rounding).
+
+Bare matmul, 16384 tokens (B32 × 512):
+
+| shape (M×K×N) | bf16 | FP8 |
+|---|---|---|
+| 16384×512×2048 (fc_in) | 1.31 ms (26 TF) | 0.68 ms (51 TF) |
+| 16384×2048×512 (fc_out) | 1.24 ms | 0.61 ms |
+| 16384×512×4112 (unembed, padded) | 2.52 ms | 1.35 ms |
+
+One Linear, forward + backward, compiled:
+
+| layer | bf16 (two runs) | FP8 | FP8 with no scaling (best case) |
+|---|---|---|---|
+| qkv | 3.07 ms | 3.14 | |
+| attn.out | 1.24 | 1.27 | |
+| fc_in | 4.52 / 4.09 | 4.71 | 3.81 (−7%) |
+| fc_out | 4.67 / 4.65 | 4.40 | 4.00 (−14%) |
+| unembed | 8.76 / 8.73 | 9.75 | 8.29 (−5%) |
+
+- **No gain: the 2× matmul is eaten by the work around it.** Each FP8 matmul needs its inputs
+  scaled and cast, and the backward needs the gradient and the input transposed (cuBLAS FP8 takes
+  only one layout). At width 512 the matmuls are small, so these memory passes cost about as much
+  as the matmul saves. Even with scaling free, a layer is only 5–14% faster.
+- **On the H100 it should be worse, not better:** its compute is ~24× the 4060's but its memory
+  bandwidth only ~12×, so the memory passes weigh twice as much. And matmuls are only ~30–35% of
+  its 14.7 ms step (2.7 TFLOP a step, ~18% MFU), so even a perfect 2× on them is ≤15%; realistic ≤3%.
+- **Drop FP8 at this size.** It pays for wide models (d ≥ 1024, big vocab: why the GPT-2
+  speedrun uses it on its 768×50k unembed). Not run on the H100. fp8.py kept for reference.
+
+### 2026-12-11: where an H100 step goes (current recipe, H100 80GB HBM3)
+
+Question: matmuls are only ~1/3 of the step. What is the rest, and which part is worth cutting?
+`sweep.py --profile 30`: a 5M-token warm-up run, then 30 steps at learning rate 0 under
+torch.profiler, then each phase on its own (synced).
+
+`R=wsd+relu2+rope+unet; uv run modal run src/speedrun/sweep.py::sweep --lrs 0.04 --qk-norm --muon --variants $R --tokens 5000000 --profile 30`
+
+**14.90 ms a step (wall); the GPU is busy 13.21 ms of it: 1.7 ms (11%) idle.** 702 kernels a step.
+
+| kernel kind | ms | share of GPU time |
+|---|---|---|
+| matmul | 4.98 | 38% |
+| fused pointwise (ReLU², RoPE, qk-norm, casts, residual adds, Muon's updates) | 3.37 | 25% |
+| fused reductions (LayerNorms, qk RMSNorms and their backward) | 2.15 | 16% |
+| attention (cuDNN flash) | 1.16 | 9% |
+| eager torch ops (cross-entropy's softmax fwd 0.23 + bwd 0.42, clip) | 0.70 | 5% |
+| other, AdamW, copies | 0.84 | 6% |
+
+| phase, synced | ms |
+|---|---|
+| get_batch | 0.68 |
+| forward + loss | 4.35 |
+| backward | 8.67 |
+| clip grad norm | 0.80 |
+| AdamW step | 0.43 |
+| Muon step | 2.11 |
+
+(The synced phases sum to 17.0 ms, more than the 14.9 ms wall: syncing stops the CPU from
+running ahead, so each phase's launch time shows.)
+
+- **Overhead outside the CUDA graph is the cheapest target, about 2–3 ms (15–20%).** Only the model
+  is graphed. The loss (eager fp32 cross-entropy on a [16384 × 4097] logits copy), clip grad norm
+  (0.8 ms for one number), AdamW and get_batch (0.7 ms of CPU indexing) all run eagerly, and the
+  GPU sits idle 1.7 ms a step waiting on them. Next: the loss inside the compiled model, the
+  batch sampled on the GPU (the train tokens fit in its memory), and clip + both optimizers in one
+  compiled function.
+- Pointwise + reductions (5.5 ms, 42%) are memory traffic; fewer fp32↔bf16 casts could trim
+  them, but that's slower work for less.
+- Muon is 2.1 ms (14%); 4 Newton–Schulz steps instead of 5 didn't help before.
+
+~$0.035. Raw: [2026-12-11_profile.jsonl](speedrun/results/2026-12-11_profile.jsonl).
+
+### 2026-12-11: cutting the overhead outside the CUDA graph (H100 80GB HBM3, two containers)
+
+Question: the profile above shows the GPU idle 1.7 ms a step while eager work outside the graph
+runs. Same math, three changes (`run_one(step_opts=...)`, variants `lossin`, `gpubatch`,
+`optcompile`):
+- `lossin`: the cross-entropy inside the compiled, CUDA-graphed function, not eager fp32 on a
+  [16384 × 4097] logits copy.
+- `gpubatch`: the train tokens on the GPU (int32, 1.9 GB: CUDA can't index uint16), each batch
+  sampled there with one gather instead of 32 CPU slices + a copy.
+- `optcompile`: clip grad norm + AdamW in one compiled function (AdamW's lr a GPU tensor so a
+  new value doesn't recompile). Muon was already compiled.
+
+```
+R=wsd+relu2+rope+unet
+uv run modal run src/speedrun/sweep.py::sweep --lrs 0.04 --qk-norm --muon --variants $R,$R+lossin+gpubatch+optcompile --tokens 5000000 --profile 30
+uv run modal run src/speedrun/sweep.py::sweep --lrs 0.04 --qk-norm --muon --variants $R+lossin,$R+gpubatch,$R+optcompile --tokens 5000000 --profile 30
+```
+
+| variant | ms/step (profiled) | steady ms (training) | GPU busy | kernels/step | val at 5M |
+|---|---|---|---|---|---|
+| current recipe | 15.10 | 14.80 | 13.28 | 702 | 2.347 |
+| + lossin | 13.92 (−7.8%) | 13.78 (−6.9%) | 12.68 | 702 | 2.350 |
+| + gpubatch | 14.38 (−4.8%) | 14.21 (−4.0%) | 13.22 | 700 | 2.344 |
+| + optcompile | 15.06 (0%) | 15.01 (+1.4%) | 13.33 | 815 | 2.349 |
+| all three | 13.66 (−9.5%) | 13.54 (−8.5%) | 12.69 | 814 | 2.344 |
+
+- **Keep `lossin` (−7%) and `gpubatch` (−4%); drop `optcompile`.** lossin removes real GPU work:
+  the eager softmax forward + backward (0.65 ms) and the fp32 logits copy, now fused into two
+  Triton kernels. gpubatch removes CPU time only (the GPU busy time is unchanged), so the CPU
+  stops holding the GPU back. optcompile splits fused AdamW into ~110 Triton kernels: no gain.
+- The singles ran in a second container without the reference; their matmul and attention
+  times match the first container's to 1%, so the same speed of H100.
+- val differs only by batch draws (gpubatch samples with CUDA's RNG): same math.
+- An earlier test of the loss in the graph (step_bench.py, before CUDA graphs) found no gain;
+  with the model graphed, everything left outside it shows, so now it pays.
+- **Now the default fast path** (`sweep.py`, `fast=True`); the variants are gone. The saved
+  training states now hold CUDA's RNG too: resuming one is exact again (checked locally: a run
+  resumed from its mid state ends at the same val, 3.7532, as the run that never stopped).
+  The older states on the Volume (state_99M/119M/139M) lack it: resuming them works, but the
+  batches after them are other draws than the original run's.
+
+New cost of a 171M run at 42% linear decay: ≈ 13.5 ms/step → ≈ 141 s of training ($0.155) +
+≈ $0.02–0.03 overhead ≈ **$0.18**. ~$0.28 for both containers.
+Raw: [2026-12-11_overhead.jsonl](speedrun/results/2026-12-11_overhead.jsonl).
+
+### 2026-12-11: fewer pointwise kernels? (RTX 4060, local, $0)
+
+Question: pointwise + norm kernels are 42% of the H100's GPU time. Can the model do less of it?
+
+- **They already run at the memory limit.** On the H100, ReLU² forward is 46 µs a layer for
+  ~150–200 MB read and written (≈3–4 TB/s, the H100's bandwidth). A kernel can't get faster;
+  only removing it or fusing it into a matmul saves anything.
+- **No biases (+ RMSNorm, as in the GPT-2 speedrun): no gain.** `--profile 10`, B16, 400k tokens:
+  108.0 ms (current) → 107.5 (no Linear biases) → 107.4 (no biases + RMSNorm), under 1%. The
+  bias gradients' sums were already fused into kernels that run anyway. Option removed again.
+- Left: torch.compile's `max-autotune` (variant `autotune`): Triton matmuls with the ReLU², bias
+  and cast work fused in, chosen by benchmarking against cuBLAS. Can't run on the 4060 (too few
+  SMs). At best ~0.5–0.8 ms of 13.5 (≤5%).
+
+### 2026-12-11: max-autotune (H100 80GB HBM3, one container)
+
+`R=wsd+relu2+rope+unet; uv run modal run src/speedrun/sweep.py::sweep --lrs 0.04 --qk-norm --muon --variants $R,$R+autotune --tokens 5000000 --profile 30`
+
+| variant | ms/step (profiled) | GPU busy | matmul | kernels/step | to step 10 | val at 5M |
+|---|---|---|---|---|---|---|
+| current (loss in graph, GPU batches) | 13.53 | 12.63 | 4.94 | 701 | 15.5 s | 2.3441 |
+| + max-autotune | 13.16 (−2.7%) | 12.43 | 4.73 | 662 | **434 s** | 2.3442 |
+
+- **Drop it.** −2.7% a step = ~4 s ($0.004) on a 171M run, but autotuning took 7 minutes to
+  compile ($0.48). Only worth it if the compile cache reliably skips that, and it missed once before.
+- Inductor's own tables: of 25 matmul shapes, cuBLAS won 24; Triton's best was 10–20% slower
+  on each. The one exception is Inductor's split-K kernel (`decompose_k`) for attn.out's weight
+  gradient (512×16384 @ 16384×512: the long token sum cut in 4 parallel chunks). The gain is
+  that kernel plus a few fused casts (39 fewer kernels), not ReLU² fused into fc_in.
+- So the step is about as cheap as these tools make it: matmuls in cuBLAS, the rest at the
+  memory limit. The next 2× has to come from fewer tokens.
+
+~$0.65 (the 7-minute autotune; estimated $0.15–0.30). Raw:
+[2026-12-11_autotune.jsonl](speedrun/results/2026-12-11_autotune.jsonl).
+
+### 2026-12-11: wider at equal cost; learning rates at 171M (H100 80GB HBM3, three containers)
+
+**Width.** Same 141 s of training each (the 171M run's cost), one container:
+`uv run modal run src/speedrun/sweep.py::sweep --lrs 0.04 --qk-norm --muon --variants wsd+relu2+rope+unet --shapes 8x512,8x640,8x768 --seconds 141 --decay-frac 0.42`
+
+| shape | params | ms/step | tokens in 141 s | val (800) |
+|---|---|---|---|---|
+| **8×512** | 29M | 13.6 | 172M | **1.3545** |
+| 8×640 | 45M | 18.8 | 124M | 1.3632 (+0.009) |
+| 8×768 | 63M | 24.0 | 96M | 1.3757 (+0.021) |
+
+- **Wider loses, and more the wider.** Per step it's cheap (2.1× the params for 1.8× the time), but
+  it reads too few tokens: at ~6 tokens per param, 8×512 is already past the size this budget
+  wants (Chinchilla's ~20), so more params only cost tokens. Keep 8×512.
+
+**Learning rates at 171M tokens** (8×512, 42% linear decay; same seed, so the same batches):
+`--lrs 0.02,0.04,0.06 --tokens 171425792` in one container, `--lrs 0.04 --adam-lr 4e-3` in another.
+
+| Muon lr | AdamW lr | val (800) |
+|---|---|---|
+| 0.02 | 2e-3 | 1.3561 |
+| 0.04 | 2e-3 | 1.3570 |
+| 0.06 | 2e-3 | 1.3549 |
+| 0.04 | 4e-3 | 1.3525 |
+
+- **Flat: the learning rates are already tuned.** Muon 0.02–0.06 all within 0.002. The two
+  identical 8×512 / 0.04 runs (here and in the width test, 172M vs 171M tokens) differ by 0.0025,
+  so that's the noise floor. AdamW 4e-3 is −0.002 to −0.0045: at the noise edge, ≈1–2% fewer
+  tokens at most. Not worth more runs.
+- (On this metric the baseline is 1.357, so 171M lands right at it, as before.)
+
+~$1.33 for the three. Raw: [2026-12-11_width_141s.jsonl](speedrun/results/2026-12-11_width_141s.jsonl),
+[2026-12-11_lr_171m.jsonl](speedrun/results/2026-12-11_lr_171m.jsonl).
+
+### 2026-12-11: the final run, from scratch (H100 80GB HBM3): $0.19, baseline matched
+
+One fresh container, the final recipe, nothing resumed. 180M tokens (5% over the 171M threshold,
+for margin: run-to-run noise is ~0.0025).
+
+`uv run modal run src/speedrun/sweep.py::sweep --lrs 0.04 --qk-norm --muon --variants wsd+relu2+rope+unet --tokens 179994624 --decay-frac 0.42 --save speedrun_final_180m`
+
+Recipe: 8×512 GPT (29M params), Muon lr 0.04 on the blocks' matrices + AdamW 2e-3 on the rest,
+QK-norm, ReLU², RoPE (adjacent pairs), U-net skips, WSD (5% warmup, 42% linear decay), B32 × 512,
+bf16, torch.compile with CUDA graphs (loss inside), batches sampled on the GPU, compile cache.
+
+| | final run | baseline |
+|---|---|---|
+| tokens | 180M (10,986 steps) | 492M |
+| **paired val (12.8k windows, [paired_eval.py](speedrun/paired_eval.py))** | **1.3368** | 1.3422 |
+| difference | **−0.0054 ± 0.0003** (better) | |
+| sweep val (800 windows) | 1.3507 | 1.357 |
+| container time | **173 s → $0.190** | 1176 s A100 → $0.70 |
+
+Where the 173 s went: training steps 10,986 × 13.51 ms = 148 s ($0.163); startup + loading the
+cached compile 10.7 s to step 10 (all `fxgraph_cache_hit`); the rest evals, data load, saving.
+`modal run` wall time on this side: 196 s (image check, upload, container boot).
+
+**Result: same loss as the baseline for $0.19 instead of $0.70: 3.7× cheaper,** 2.7× fewer
+tokens and 2× cheaper per token (H100 + compile + CUDA graphs). Model: `runs/speedrun_final_180m/`.
+Raw: [2026-12-11_final_180m.jsonl](speedrun/results/2026-12-11_final_180m.jsonl).
+
 ## Where this leaves the goal
 
 - Systems: $0.70 → $0.34 for the same tokens.
@@ -616,4 +858,10 @@ Update after the sweep: B128 loses too much at equal tokens, so the operating po
    is no faster on an H100, bigger loses. $0.10 of training reaches about 1.506.
 6b. ~~Time-to-target, 210 s~~ done 2026-12-11: 4×512 1.412 (out of capacity), 8×512 1.427 on a slow
    machine (134M tokens). Neither reached 1.333; current recipe ≈ $0.25–0.30.
+5c. ~~FP8 matmuls~~ done 2026-12-11 (4060, $0): no gain at width 512; the casts and transposes eat
+   the 2× matmul. Drop.
+5e. ~~Wider at equal cost; lrs at 171M~~ done 2026-12-11: 8×640/8×768 lose (+0.009/+0.021);
+   Muon lr flat over 0.02–0.06, AdamW 4e-3 within noise. FP8, no biases, max-autotune: no gain.
+5d. ~~Step overhead outside the CUDA graph~~ done 2026-12-11: loss in the graph −7%, batches
+   sampled on the GPU −4% (both now the default), compiled clip + AdamW no gain.
 7. Evals in the speedrun: one large eval at the end, plus a few late checks to stop early.

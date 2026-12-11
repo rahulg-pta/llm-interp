@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 from torch import Tensor, nn
+from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
 
 
 class ResidualProj(nn.Linear):
@@ -60,7 +61,9 @@ class FlashAttention(nn.Module):
             self.register_buffer('rope_cos', angles.cos(), persistent=False)
             self.register_buffer('rope_sin', angles.sin(), persistent=False)
 
-    def forward(self, x: Tensor, ve: Tensor | None = None) -> Tensor:
+    def forward(
+        self, x: Tensor, ve: Tensor | None = None, block_mask: BlockMask | None = None
+    ) -> Tensor:
         # x: [B T D]
         # ve: [B T D] or None
         # out: [B T D]
@@ -76,7 +79,10 @@ class FlashAttention(nn.Module):
             q, k = self.q_norm(q), self.k_norm(k)  # each [B H T Dh]
         if self.rope:
             q, k = self._rotate(q), self._rotate(k)  # each [B H T Dh]
-        z = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # [B H T Dh]
+        if block_mask is None:
+            z = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # [B H T Dh]
+        else:  # document masking: causal, and only within the token's own story
+            z = flex_attention(q, k, v, block_mask=block_mask)  # [B H T Dh]
         z = self.hook_z(rearrange(z, 'B H T Dh -> B T H Dh'))  # [B T H Dh]
         return self.out(rearrange(z, 'B T H Dh -> B T (H Dh)'))  # [B T D]
 
@@ -189,12 +195,16 @@ class Block(nn.Module):
         self.hook_resid_mid = nn.Identity()
         self.hook_resid_post = nn.Identity()
 
-    def forward(self, resid_pre: Tensor, ve: Tensor | None = None) -> Tensor:
+    def forward(
+        self, resid_pre: Tensor, ve: Tensor | None = None, block_mask: BlockMask | None = None
+    ) -> Tensor:
         # resid_pre: [B T D]
         # ve: [B T D] or None
         # out: [B T D]
         resid_pre = self.hook_resid_pre(resid_pre)
-        resid_mid = self.hook_resid_mid(resid_pre + self.attn(self.ln1(resid_pre), ve))
+        resid_mid = self.hook_resid_mid(
+            resid_pre + self.attn(self.ln1(resid_pre), ve, block_mask)
+        )
         resid_post = self.hook_resid_post(resid_mid + self.mlp(self.ln2(resid_mid)))
         return resid_post  # [B T D]
 
@@ -229,6 +239,10 @@ class GPTConfig:
     # n extra token embeddings added into v (value embeddings): table i into block i's
     # v and into block L-n+i's (0: none)
     value_embeds: int = 0
+    # document masking: the token id that starts each document (TinyStories' eot, 4096);
+    # a token then attends only to earlier tokens of its own document, not to the
+    # unrelated stories before it in the window (-1: off, plain causal attention)
+    doc_sep: int = -1
 
     @property
     def d_head(self) -> int:
@@ -306,6 +320,7 @@ class GPT(nn.Module):
         L, n_ve = self.n_layers, len(self.value_embeds)
         ves = [table(idx) for table in self.value_embeds]  # each [B T D]
         skips = []  # each [B T D]
+        block_mask = self.doc_block_mask(idx) if self.cfg.doc_sep >= 0 else None
         for i, block in enumerate(self.blocks):
             if self.skip_weights is not None and i >= L - L // 2:
                 resid = resid + self.skip_weights[L - 1 - i] * skips.pop()  # [B T D]
@@ -315,13 +330,27 @@ class GPT(nn.Module):
                 ve = ves[i - (L - n_ve)]
             else:
                 ve = None
-            resid = block(resid, ve)
+            resid = block(resid, ve, block_mask)
             if self.skip_weights is not None and i < L // 2:
                 skips.append(resid)
         logits = self.unembed(self.ln_final(resid))  # [B T V]
         if self.cfg.softcap:
             logits = self.cfg.softcap * torch.tanh(logits / self.cfg.softcap)  # [B T V]
         return logits  # [B T V]
+
+    def doc_block_mask(self, idx: Tensor) -> BlockMask:
+        """Which keys each query may attend to: earlier (or the same) positions of the
+        same document. A document starts at each cfg.doc_sep token, which belongs to the
+        document it starts.
+        """
+        # idx: long[B T]
+        B, T = idx.shape
+        doc = (idx == self.cfg.doc_sep).cumsum(-1)  # long[B T]: document number per token
+
+        def same_doc_causal(b: Tensor, h: Tensor, q: Tensor, kv: Tensor) -> Tensor:
+            return (kv <= q) & (doc[b, q] == doc[b, kv])
+
+        return create_block_mask(same_doc_causal, B, None, T, T, device=idx.device)
 
     @property
     def W_E(self) -> Tensor:

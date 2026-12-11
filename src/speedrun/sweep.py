@@ -31,6 +31,91 @@ N_CTX = 512  # the baseline's context, and every run's eval windows
 CACHE = '/compile_cache'  # torch.compile's kernel caches, on a Modal Volume
 
 
+def kind_of(kernel: str) -> str:
+    """A GPU kernel's rough job, from its name."""
+    k = kernel.lower()
+    if 'flash' in k or 'fmha' in k or 'attention' in k:
+        return 'attention'
+    if any(w in k for w in ('gemm', 'nvjet', 'cutlass', 'xmma', 'sm90', 'sm80', 'cublas')):
+        return 'matmul'
+    if k.startswith('triton_red') or k.startswith('triton_per'):
+        return 'fused reduction (norms, loss, grad norm)'
+    if k.startswith('triton_'):
+        return 'fused pointwise'
+    if 'adam' in k or 'multi_tensor' in k:
+        return 'AdamW'
+    if 'memcpy' in k or 'memset' in k:
+        return 'copy / memset'
+    if any(w in k for w in ('elementwise', 'vectorized', 'reduce', 'softmax')):
+        return 'eager torch ops'
+    return 'other'
+
+
+def profile_steps(step, phases, n: int) -> dict:
+    """Where a training step's time goes: wall time per step, GPU-busy time per kernel kind
+    and the top kernels (torch.profiler over n steps), and each phase on its own (synced,
+    from phases: name -> a function running that phase of one step, in order).
+    """
+    import torch
+    from torch.autograd import DeviceType
+    from torch.profiler import ProfilerActivity, profile
+
+    for _ in range(5):
+        step()
+    torch.cuda.synchronize()
+    t = time.perf_counter()
+    for _ in range(n):
+        step()
+    torch.cuda.synchronize()
+    wall_ms = (time.perf_counter() - t) / n * 1e3
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        for _ in range(n):
+            step()
+        torch.cuda.synchronize()
+    kernels = {
+        e.key: e.self_device_time_total / n / 1e3  # ms per step
+        for e in prof.key_averages()
+        if e.device_type == DeviceType.CUDA and e.self_device_time_total > 0
+        and '#' not in e.key  # annotations like Optimizer.step#Muon.step: ranges, not kernels
+    }
+    gpu_ms = sum(kernels.values())
+    kinds: dict[str, float] = {}
+    for k, v in kernels.items():
+        kinds[kind_of(k)] = kinds.get(kind_of(k), 0) + v
+    synced: dict[str, float] = {name: 0.0 for name, _ in phases}
+    for _ in range(n):
+        for name, fn in phases:
+            torch.cuda.synchronize()
+            t = time.perf_counter()
+            fn()
+            torch.cuda.synchronize()
+            synced[name] += (time.perf_counter() - t) * 1e3 / n
+    top = sorted(kernels.items(), key=lambda kv: -kv[1])[:30]
+    out = {
+        'wall_ms': round(wall_ms, 2),
+        'gpu_busy_ms': round(gpu_ms, 2),
+        'kinds_ms': {k: round(v, 3) for k, v in sorted(kinds.items(), key=lambda kv: -kv[1])},
+        'phases_synced_ms': {k: round(v, 3) for k, v in synced.items()},
+        'top_kernels_ms': [(k[:120], round(v, 3)) for k, v in top],
+        'n_kernels_per_step': round(
+            sum(
+                e.count
+                for e in prof.key_averages()
+                if e.device_type == DeviceType.CUDA and '#' not in e.key
+            )
+            / n
+        ),
+    }
+    print(f'  profile: {wall_ms:.2f} ms/step wall, GPU busy {gpu_ms:.2f} ms', flush=True)
+    for k, v in out['kinds_ms'].items():
+        print(f'    {k:42s} {v:7.3f} ms  {v / gpu_ms:5.1%}', flush=True)
+    for k, v in out['phases_synced_ms'].items():
+        print(f'    phase {k:36s} {v:7.3f} ms', flush=True)
+    for k, v in out['top_kernels_ms']:
+        print(f'    {v:7.3f} ms  {k}', flush=True)
+    return out
+
+
 def run_one(
     data,
     *,
@@ -57,6 +142,7 @@ def run_one(
     shape: str = '8x512',
     seconds: float = 0,
     fast: bool = True,
+    profile: int = 0,
 ) -> dict:
     """Train a fresh GPT of shape '<layers>x<d_model>' (64-dim heads) on tokens tokens; its
     val loss at each quarter of the run.
@@ -65,8 +151,10 @@ def run_one(
     copy first, then a fresh model trains for as many steps as fit in seconds (tokens
     is then ignored).
 
-    fast: the cheaper step with the same math (step_bench.py, 2026-12-11): the model under
-    CUDA graphs (torch.compile mode 'reduce-overhead') and Muon's whole update compiled.
+    fast: the cheaper step with the same math (step_bench.py, notes 2026-12-11): the model
+    and the loss compiled together under CUDA graphs (torch.compile mode 'reduce-overhead'),
+    Muon's whole update compiled, and the train tokens on the GPU (int32, ~1.9 GB: CUDA
+    can't index uint16), batches sampled there with CUDA's RNG: no CPU slicing or copy.
 
     muon: the blocks' matrices on Muon at max_lr, everything else (embeddings, unembed,
     norm gains, biases) on AdamW at adam_lr. Both follow the same schedule shape.
@@ -78,7 +166,11 @@ def run_one(
     (on AdamW, getting both gradients). rope: RoPE in attention, no learned pos_embed.
     anywhere: training windows start at any token, not only at a story's first.
     extras: GPTConfig switches from the GPT-2 speedrun: 'rmsnorm' (norm 'rms'), 'softcap'
-    (30), 'unet' (skips), 'valemb' (2 value embeddings: blocks 0, 1 and L-2, L-1).
+    (30), 'unet' (skips), 'valemb' (2 value embeddings: blocks 0, 1 and L-2, L-1),
+    'docmask' (attention only within a token's own story: doc_sep 4096, the eot),
+    'autotune' (torch.compile mode
+    'max-autotune': Triton matmuls that fuse the pointwise work around them, picked by
+    benchmarking; CUDA graphs too).
 
     save_dir: where to save checkpoint.pt at the end (train.py's format: load_checkpoint
     opens it) and, at each token count in save_at, state_<n>M.pt: the whole training
@@ -89,6 +181,9 @@ def run_one(
     n_ctx: the training context. Every run is scored on the same N_CTX-token val
     windows; a shorter context reads each in chunks of n_ctx overlapping by half, so
     every token after the first chunk is predicted from at least n_ctx/2 tokens before it.
+
+    profile: after training, profile_steps over that many more steps, at learning rate 0
+    (the weights don't move, so the final val is unchanged); in the result as 'profile'.
     """
     import os
     from dataclasses import asdict
@@ -112,6 +207,7 @@ def run_one(
         softcap=30.0 if 'softcap' in extras else 0.0,
         unet='unet' in extras,
         value_embeds=2 if 'valemb' in extras else 0,
+        doc_sep=4096 if 'docmask' in extras else -1,
     )
 
     def build():
@@ -152,44 +248,73 @@ def run_one(
         for o in opts:
             for g in o.param_groups:
                 g['base_lr'] = g['lr']
-        mode = 'reduce-overhead' if fast else None
+        mode = ('max-autotune' if 'autotune' in extras else 'reduce-overhead') if fast else None
         fwd = torch.compile(model, mode=mode) if compile else model
-        return model, params, opts, fwd
+        if compile and fast:  # the loss in the graph too: −7% a step (notes, 2026-12-11)
+            loss_fn = torch.compile(lambda x, y: batch_loss(model, x, y), mode=mode)
+        else:
+            loss_fn = lambda x, y: batch_loss(fwd, x, y)  # noqa: E731
+        return model, params, opts, fwd, loss_fn
 
-    def train_step(params, opts, fwd, frac: float) -> torch.Tensor:
+    train_gpu = starts_gpu = None
+    if fast:  # −4% a step (notes, 2026-12-11)
+        train_gpu = data.train.cuda().to(torch.int32)
+        starts_gpu = None if anywhere else data.train_starts.cuda()
+        offs = torch.arange(n_ctx + 1, device='cuda')  # long[T+1]
+
+    def sample() -> tuple[torch.Tensor, torch.Tensor]:
+        """A training batch x, y: each long[B T] on the GPU."""
+        if train_gpu is None:
+            return get_batch(
+                data.train,
+                batch_size=batch_size,
+                n_ctx=n_ctx,
+                starts=None if anywhere else data.train_starts,
+            )
+        n = len(train_gpu)
+        if starts_gpu is None:
+            ix = torch.randint(n - n_ctx, (batch_size,), device='cuda')  # long[B]
+        else:
+            ix = starts_gpu[torch.randint(len(starts_gpu), (batch_size,), device='cuda')]
+            ix = ix.clamp(max=n - n_ctx - 1)  # long[B]
+        w = train_gpu[ix[:, None] + offs].long()  # [B T+1]
+        return w[:, :-1], w[:, 1:]
+
+    def set_lr(opts, frac: float):
         for o in opts:
             for g in o.param_groups:
                 g['lr'] = g['base_lr'] * frac
-        x, y = get_batch(
-            data.train,
-            batch_size=batch_size,
-            n_ctx=n_ctx,
-            starts=None if anywhere else data.train_starts,
-        )
-        loss = batch_loss(fwd, x, y)
-        for o in opts:
-            o.zero_grad(set_to_none=True)
-        loss.backward()
+
+    def opt_step(params, opts):
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         for o in opts:
             o.step()
+
+    def train_step(params, opts, frac: float, loss_fn) -> torch.Tensor:
+        set_lr(opts, frac)
+        x, y = sample()
+        loss = loss_fn(x, y)
+        for o in opts:
+            o.zero_grad(set_to_none=True)
+        loss.backward()
+        opt_step(params, opts)
         return loss
 
     step_s = None
     if seconds:
-        _, t_params, t_opts, t_fwd = build()
+        _, t_params, t_opts, _, t_loss = build()
         for _ in range(10):  # compile and warm up
-            train_step(t_params, t_opts, t_fwd, 0.1)
+            train_step(t_params, t_opts, 0.1, t_loss)
         torch.cuda.synchronize()
         t = time.perf_counter()
         for _ in range(30):
-            train_step(t_params, t_opts, t_fwd, 0.1)
+            train_step(t_params, t_opts, 0.1, t_loss)
         torch.cuda.synchronize()
         step_s = (time.perf_counter() - t) / 30
         tokens = int(seconds / step_s) * batch_size * n_ctx
-        del t_params, t_opts, t_fwd
+        del t_params, t_opts, t_loss
     t_build = time.perf_counter()
-    model, params, opts, fwd = build()
+    model, params, opts, fwd, loss_fn = build()
     n_params = sum(p.numel() for p in params)
     start = 0
     if resume:
@@ -198,7 +323,12 @@ def run_one(
         model.load_state_dict(st['model'])
         for o, o_state in zip(opts, st['opts'], strict=True):
             o.load_state_dict(o_state)
-        torch.set_rng_state(st['rng'].cpu())  # the batches continue where they stopped
+        # the batches continue where they stopped: CPU RNG (get_batch), CUDA RNG (fast's sampler)
+        torch.set_rng_state(st['rng'].cpu())
+        if 'cuda_rng' in st:
+            torch.cuda.set_rng_state(st['cuda_rng'].cpu())
+        else:  # saved before batches were sampled on the GPU: same data, other draws
+            print('  (state has no CUDA RNG: the batches after it differ from the original run)', flush=True)
         start = st['step']
         print(f'  resumed at step {start} ({st["tokens"] / 1e6:.0f}M tokens)', flush=True)
     save_steps = {t // (batch_size * n_ctx) for t in save_at}
@@ -267,7 +397,7 @@ def run_one(
     eval_s = 0.0  # time in evals after it
     train_loss = float('nan')
     for step in range(start, steps):
-        loss = train_step(params, opts, fwd, lr_frac(step))
+        loss = train_step(params, opts, lr_frac(step), loss_fn)
         done = step + 1
         if done in save_steps:
             t_s = time.perf_counter()
@@ -280,6 +410,7 @@ def run_one(
                     'step': done,
                     'tokens': tok,
                     'rng': torch.get_rng_state(),
+                    'cuda_rng': torch.cuda.get_rng_state(),
                 },
                 f'{save_dir}/state_{tok // 10**6}M.pt',
             )
@@ -308,6 +439,30 @@ def run_one(
     train_s = t_end - t0
     # ms per training step after compiling: from the first quarter on, evals left out
     steady_ms = (t_end - t_q1 - eval_s) / max(1, steps - first_q) * 1e3
+    prof = None
+    if profile:
+        set_lr(opts, 0.0)  # the weights don't move from here on
+
+        def zero_lr_step():
+            train_step(params, opts, 0.0, loss_fn)
+
+        box = {}
+
+        def fwd_loss():
+            box['loss'] = loss_fn(*box['xy'])
+
+        def backward():
+            for o in opts:
+                o.zero_grad(set_to_none=True)
+            box['loss'].backward()
+
+        phases = [
+            ('sample batch', lambda: box.update(xy=sample())),
+            ('forward + loss', fwd_loss),
+            ('backward', backward),
+            ('clip + optimizers', lambda: opt_step(params, opts)),
+        ]
+        prof = profile_steps(zero_lr_step, phases, profile)
     final = val_loss(val_windows)
     curve.append((steps * batch_size * n_ctx, round(final, 4)))
     if save_dir:
@@ -323,6 +478,8 @@ def run_one(
         'mlp_act': mlp_act,
         'shape': shape,
         'fast': fast,
+        'loss_in_graph': compile and fast,
+        'gpu_batches': fast,
         'params': n_params,
         'seconds_budget': seconds or None,
         'step_ms': round(step_s * 1e3, 2) if step_s else None,
@@ -347,6 +504,7 @@ def run_one(
         'val': round(final, 4),
         'train_s': round(train_s, 1),
         'curve': curve,
+        'profile': prof,
     }
 
 
@@ -368,12 +526,14 @@ def _sweep(
     resume: str = '',
     decay_frac: float = 0.3,
     decay_shape: str = 'linear',
+    profile: int = 0,
 ) -> list[dict]:
     """Every learning rate in lrs for every variant and shape: comma-separated lists.
     A variant is 'base' or a '+'-joined set of 'wsd' (schedule), 'relu2' (MLP
     activation), 'tie' (tied embed/unembed), 'rope' and
     'anywhere' (training windows start at any token), 'c<n>' (context n),
-    'rmsnorm', 'softcap', 'unet', 'valemb' (run_one's extras); a shape is '<layers>x<d_model>'.
+    'rmsnorm', 'softcap', 'unet', 'valemb', 'docmask', 'autotune' (run_one's
+    extras); a shape is '<layers>x<d_model>'.
     seconds: equal-time budget per run. ctxs: training contexts; batch_size is for N_CTX,
     and a shorter context gets more windows per step (the same tokens per step).
     save: a run name: one run only, saved to runs/<save>/ (run_one's save_dir); save_at:
@@ -405,7 +565,7 @@ def _sweep(
         for part in [q for q in parts if q[0] == 'c' and q[1:].isdigit()]:
             ctx = int(part[1:])
             parts.remove(part)
-        extras = {'rmsnorm', 'softcap', 'unet', 'valemb'}
+        extras = {'rmsnorm', 'softcap', 'unet', 'valemb', 'docmask', 'autotune'}
         assert parts <= {'wsd', 'relu2', 'tie', 'rope', 'anywhere'} | extras, variant
         r = run_one(
             data,
@@ -432,6 +592,7 @@ def _sweep(
             shape=shape,
             seconds=seconds,
             fast=fast,
+            profile=profile,
         )
         r['variant'] = variant
         # H100s on Modal differed by up to 1.7x per step (2026-12-11): record which one ran it
@@ -506,6 +667,7 @@ def sweep(
     resume: str = '',
     decay_frac: float = 0.3,
     decay_shape: str = 'linear',
+    profile: int = 0,
 ):
     import os
     import sys
@@ -529,6 +691,7 @@ def sweep(
         resume=resume,
         decay_frac=decay_frac,
         decay_shape=decay_shape,
+        profile=profile,
     )
     compile_cache.commit()  # what this run compiled, for the next container
     runs_vol.commit()
@@ -556,6 +719,7 @@ if __name__ == '__main__':
     p.add_argument('--resume', default='')
     p.add_argument('--decay-frac', type=float, default=0.3)
     p.add_argument('--decay-shape', default='linear')
+    p.add_argument('--profile', type=int, default=0)
     a = p.parse_args()
     _sweep(
         a.batch_size,
@@ -575,4 +739,5 @@ if __name__ == '__main__':
         resume=a.resume,
         decay_frac=a.decay_frac,
         decay_shape=a.decay_shape,
+        profile=a.profile,
     )
