@@ -27,7 +27,8 @@ R = '/root/llm-interp'
 REQS = 'cache/modal_requirements.txt'  # written by the repo's modal_app.py
 H100_PER_S = 3.95 / 3600
 TOKENS = 3000 * 32 * 512  # 49M: a tenth of the baseline's 492M
-N_CTX = 512
+N_CTX = 512  # the baseline's context, and every run's eval windows
+CACHE = '/compile_cache'  # torch.compile's kernel caches, on a Modal Volume
 
 
 def run_one(
@@ -44,6 +45,13 @@ def run_one(
     schedule: str = 'cosine',
     mlp_act: str = 'relu',
     tie: bool = False,
+    rope: bool = False,
+    anywhere: bool = False,
+    extras: tuple[str, ...] = (),
+    save_dir: str = '',
+    save_at: tuple[int, ...] = (),
+    resume: str = '',
+    n_ctx: int = N_CTX,
     shape: str = '8x512',
     seconds: float = 0,
     fast: bool = True,
@@ -64,18 +72,43 @@ def run_one(
     schedule 'cosine': warmup 5% of steps, cosine down to 0.1 x. 'wsd' (warmup-stable-decay):
     warmup 5%, flat at the peak, then linear down to 0 over the last 30%.
     mlp_act: 'relu' or 'relu2' (GPTConfig.mlp_act). tie: unembed shares embed's weight
-    (on AdamW, getting both gradients).
+    (on AdamW, getting both gradients). rope: RoPE in attention, no learned pos_embed.
+    anywhere: training windows start at any token, not only at a story's first.
+    extras: GPTConfig switches from the GPT-2 speedrun: 'rmsnorm' (norm 'rms'), 'softcap'
+    (30), 'unet' (skips), 'valemb' (2 value embeddings: blocks 0, 1 and L-2, L-1).
+
+    save_dir: where to save checkpoint.pt at the end (train.py's format: load_checkpoint
+    opens it) and, at each token count in save_at, state_<n>M.pt: the whole training
+    state (model, optimizers, step, the batch sampler's RNG), to resume from. resume: a
+    state_<n>M.pt to continue from; with WSD, saved in the flat phase, a run of any
+    total length whose decay starts after it continues exactly as if never stopped.
+
+    n_ctx: the training context. Every run is scored on the same N_CTX-token val
+    windows; a shorter context reads each in chunks of n_ctx overlapping by half, so
+    every token after the first chunk is predicted from at least n_ctx/2 tokens before it.
     """
+    import os
+    from dataclasses import asdict
+
     import torch
+    import torch.nn.functional as F
 
     from data import get_batch
     from gpt import GPT, GPTConfig
     from train import LRSchedule, batch_loss, lr_at
 
+    # every run compiles its own model: without a reset, runs in one process pile up
+    # compiled versions of GPT.forward until dynamo's recompile_limit (8) makes it fall back
+    # to eager (the 5th and 6th runs of the 2026-12-11 tricks sweep: 40 ms/step, not 15)
+    torch._dynamo.reset()
     n_layers, d_model = (int(v) for v in shape.split('x'))
     cfg = GPTConfig(
-        d_vocab=4097, n_ctx=N_CTX, d_model=d_model, n_heads=d_model // 64, n_layers=n_layers,
-        tie_embed=tie, qk_norm=qk_norm, mlp_act=mlp_act,
+        d_vocab=4097, n_ctx=n_ctx, d_model=d_model, n_heads=d_model // 64, n_layers=n_layers,
+        tie_embed=tie, qk_norm=qk_norm, mlp_act=mlp_act, rope=rope,
+        norm='rms' if 'rmsnorm' in extras else 'layer',
+        softcap=30.0 if 'softcap' in extras else 0.0,
+        unet='unet' in extras,
+        value_embeds=2 if 'valemb' in extras else 0,
     )
 
     def build():
@@ -124,7 +157,12 @@ def run_one(
         for o in opts:
             for g in o.param_groups:
                 g['lr'] = g['base_lr'] * frac
-        x, y = get_batch(data.train, batch_size=batch_size, n_ctx=N_CTX, starts=data.train_starts)
+        x, y = get_batch(
+            data.train,
+            batch_size=batch_size,
+            n_ctx=n_ctx,
+            starts=None if anywhere else data.train_starts,
+        )
         loss = batch_loss(fwd, x, y)
         for o in opts:
             o.zero_grad(set_to_none=True)
@@ -145,11 +183,25 @@ def run_one(
             train_step(t_params, t_opts, t_fwd, 0.1)
         torch.cuda.synchronize()
         step_s = (time.perf_counter() - t) / 30
-        tokens = int(seconds / step_s) * batch_size * N_CTX
+        tokens = int(seconds / step_s) * batch_size * n_ctx
         del t_params, t_opts, t_fwd
+    t_build = time.perf_counter()
     model, params, opts, fwd = build()
     n_params = sum(p.numel() for p in params)
-    steps = tokens // (batch_size * N_CTX)
+    start = 0
+    if resume:
+        st = torch.load(resume, map_location='cuda', weights_only=False)
+        assert st['gpt_cfg'] == asdict(cfg), 'resume: a different model'
+        model.load_state_dict(st['model'])
+        for o, o_state in zip(opts, st['opts'], strict=True):
+            o.load_state_dict(o_state)
+        torch.set_rng_state(st['rng'].cpu())  # the batches continue where they stopped
+        start = st['step']
+        print(f'  resumed at step {start} ({st["tokens"] / 1e6:.0f}M tokens)', flush=True)
+    save_steps = {t // (batch_size * n_ctx) for t in save_at}
+    if save_dir:
+        os.makedirs(save_dir, exist_ok=True)
+    steps = tokens // (batch_size * n_ctx)
     if seconds:
         print(
             f'  {shape}: {n_params / 1e6:.1f}M params, {step_s * 1e3:.1f} ms/step'
@@ -158,6 +210,10 @@ def run_one(
         )
     cosine = LRSchedule(max_lr=max_lr, warmup=max(1, steps // 20), min_lr_frac=0.1)
     decay_from = int(steps * 0.7)
+    if start or save_steps:  # resuming is exact only from the flat phase
+        assert schedule == 'wsd', 'checkpoints to resume from: WSD only'
+        for s_ in [start, *save_steps]:
+            assert s_ == 0 or cosine.warmup <= s_ <= decay_from, (s_, cosine.warmup, decay_from)
 
     def lr_frac(step: int) -> float:
         """The schedule as a fraction of the peak learning rate."""
@@ -170,40 +226,87 @@ def run_one(
             return 1.0
         return 1 - (step - decay_from) / (steps - decay_from)
 
+    # val windows read in chunks of n_ctx: offsets 0, stride, 2 stride, ...; the first
+    # chunk scores all its tokens, each later one only its last stride (new) tokens
+    stride = n_ctx if n_ctx == N_CTX else n_ctx // 2
+    offsets = list(range(0, N_CTX - n_ctx + 1, stride))
+    assert offsets[-1] + n_ctx == N_CTX, (n_ctx, stride)
+    scored = torch.zeros(len(offsets), n_ctx, dtype=torch.bool, device='cuda')  # [C T]
+    scored[0] = True
+    scored[1:, n_ctx - stride :] = True
+
     @torch.no_grad()
     def val_loss(windows) -> float:
+        """Mean next-token loss over every token of the N_CTX-token windows."""
         model.eval()
-        losses = []
+        total = 0.0
         for i in range(0, len(windows), 64):
             ix = windows[i : i + 64]
-            x = torch.stack([data.val[j : j + N_CTX] for j in ix]).cuda().long()
-            y = torch.stack([data.val[j + 1 : j + 1 + N_CTX] for j in ix]).cuda().long()
-            losses.append(batch_loss(fwd, x, y).item() * len(ix))
+            x = torch.stack([data.val[j + o : j + o + n_ctx] for j in ix for o in offsets])
+            y = torch.stack(
+                [data.val[j + o + 1 : j + o + 1 + n_ctx] for j in ix for o in offsets]
+            )
+            x, y = x.cuda().long(), y.cuda().long()  # each long[(W C) T]
+            with torch.autocast('cuda', dtype=torch.bfloat16):
+                logits = fwd(x)  # [(W C) T V]
+            nll = F.cross_entropy(logits.float().transpose(1, 2), y, reduction='none')
+            total += nll.view(len(ix), len(offsets), n_ctx)[:, scored].sum().item()
         model.train()
-        return sum(losses) / len(windows)
+        return total / (len(windows) * N_CTX)
 
     curve = []
-    quarters = {steps * k // 4 for k in (1, 2, 3)}
+    quarters = {q for q in (steps * k // 4 for k in (1, 2, 3)) if q > start}
+    first_q = min(quarters, default=start)
     t0 = time.perf_counter()
+    t_q1 = 0.0  # when the first quarter's step was done (compiling is over by then)
+    eval_s = 0.0  # time in evals after it
     train_loss = float('nan')
-    for step in range(steps):
+    for step in range(start, steps):
         loss = train_step(params, opts, fwd, lr_frac(step))
         done = step + 1
+        if done in save_steps:
+            t_s = time.perf_counter()
+            tok = done * batch_size * n_ctx
+            torch.save(
+                {
+                    'gpt_cfg': asdict(cfg),
+                    'model': model.state_dict(),
+                    'opts': [o.state_dict() for o in opts],
+                    'step': done,
+                    'tokens': tok,
+                    'rng': torch.get_rng_state(),
+                },
+                f'{save_dir}/state_{tok // 10**6}M.pt',
+            )
+            eval_s += time.perf_counter() - t_s  # left out of steady_ms, like evals
+            print(f'  saved state_{tok // 10**6}M.pt at step {done}', flush=True)
+        if done == start + 10:  # compiling (or loading it from the cache) and CUDA graphs are done
+            loss.item()
+            to_step10_s = time.perf_counter() - t_build
         if done in quarters:
             train_loss = loss.item()
             if train_loss != train_loss or train_loss > 20:  # nan or blown up
                 print(f'  B{batch_size} lr {max_lr:.0e}: diverged at step {done}', flush=True)
                 return {'batch_size': batch_size, 'max_lr': max_lr, 'qk_norm': qk_norm, 'muon': muon, 'diverged_at': done}
+            t_e = time.perf_counter()
+            if done == first_q:
+                t_q1 = t_e
             v = val_loss(val_windows[:100])
-            curve.append((done * batch_size * N_CTX, round(v, 4)))
+            eval_s += time.perf_counter() - t_e
+            curve.append((done * batch_size * n_ctx, round(v, 4)))
             print(
                 f'  B{batch_size} lr {max_lr:.0e} step {done}/{steps}  train {train_loss:.3f}'
                 f'  val(100) {v:.3f}  {time.perf_counter() - t0:.0f}s',
                 flush=True,
             )
-    train_s = time.perf_counter() - t0
+    t_end = time.perf_counter()
+    train_s = t_end - t0
+    # ms per training step after compiling: from the first quarter on, evals left out
+    steady_ms = (t_end - t_q1 - eval_s) / max(1, steps - first_q) * 1e3
     final = val_loss(val_windows)
-    curve.append((steps * batch_size * N_CTX, round(final, 4)))
+    curve.append((steps * batch_size * n_ctx, round(final, 4)))
+    if save_dir:
+        torch.save({'gpt_cfg': asdict(cfg), 'model': model.state_dict()}, f'{save_dir}/checkpoint.pt')
     return {
         'batch_size': batch_size,
         'max_lr': max_lr,
@@ -217,7 +320,15 @@ def run_one(
         'seconds_budget': seconds or None,
         'step_ms': round(step_s * 1e3, 2) if step_s else None,
         'adam_lr': adam_lr if muon else None,
-        'tokens': steps * batch_size * N_CTX,
+        'tie': tie,
+        'rope': rope,
+        'anywhere': anywhere,
+        'extras': sorted(extras),
+        'n_ctx': n_ctx,
+        'steady_ms': round(steady_ms, 2),
+        'to_step10_s': round(to_step10_s, 1),
+        'resumed_from_step': start or None,
+        'tokens': steps * batch_size * n_ctx,
         'steps': steps,
         'val': round(final, 4),
         'train_s': round(train_s, 1),
@@ -237,11 +348,20 @@ def _sweep(
     shapes: str = '8x512',
     seconds: float = 0,
     fast: bool = True,
+    ctxs: str = '512',
+    save: str = '',
+    save_at: str = '',
+    resume: str = '',
 ) -> list[dict]:
     """Every learning rate in lrs for every variant and shape: comma-separated lists.
     A variant is 'base' or a '+'-joined set of 'wsd' (schedule), 'relu2' (MLP
-    activation) and 'tie' (tied embed/unembed); a shape is '<layers>x<d_model>'.
-    seconds: equal-time budget per run.
+    activation), 'tie' (tied embed/unembed), 'rope' and
+    'anywhere' (training windows start at any token), 'c<n>' (context n),
+    'rmsnorm', 'softcap', 'unet', 'valemb' (run_one's extras); a shape is '<layers>x<d_model>'.
+    seconds: equal-time budget per run. ctxs: training contexts; batch_size is for N_CTX,
+    and a shorter context gets more windows per step (the same tokens per step).
+    save: a run name: one run only, saved to runs/<save>/ (run_one's save_dir); save_at:
+    comma-separated token counts in millions for its state_<n>M.pt; resume: a state file.
     """
     t_start = time.time()
     import torch
@@ -256,17 +376,24 @@ def _sweep(
     val_windows = starts[torch.randperm(len(starts), generator=g)[:800]].tolist()
     out = []
     runs = [
-        (v, sh, float(lr))
+        (v, sh, float(lr), int(c))
+        for c in ctxs.split(',')
         for v in variants.split(',')
         for sh in shapes.split(',')
         for lr in lrs.split(',')
     ]
-    for variant, shape, lr in runs:
+    assert not (save or resume) or len(runs) == 1, 'save / resume: one run per call'
+    for variant, shape, lr, ctx in runs:
         parts = set(variant.split('+')) - {'base'}
-        assert parts <= {'wsd', 'relu2', 'tie'}, variant
+        # 'c<n>': this variant trains at context n, whatever ctxs says
+        for part in [q for q in parts if q[0] == 'c' and q[1:].isdigit()]:
+            ctx = int(part[1:])
+            parts.remove(part)
+        extras = {'rmsnorm', 'softcap', 'unet', 'valemb'}
+        assert parts <= {'wsd', 'relu2', 'tie', 'rope', 'anywhere'} | extras, variant
         r = run_one(
             data,
-            batch_size=batch_size,
+            batch_size=batch_size * N_CTX // ctx,
             max_lr=lr,
             tokens=tokens,
             val_windows=val_windows,
@@ -277,6 +404,13 @@ def _sweep(
             schedule='wsd' if 'wsd' in parts else 'cosine',
             mlp_act='relu2' if 'relu2' in parts else 'relu',
             tie='tie' in parts,
+            rope='rope' in parts,
+            anywhere='anywhere' in parts,
+            extras=tuple(sorted(parts & extras)),
+            save_dir=f'runs/{save}' if save else '',
+            save_at=tuple(int(float(m) * 10**6) for m in save_at.split(',') if m),
+            resume=resume,
+            n_ctx=ctx,
             shape=shape,
             seconds=seconds,
             fast=fast,
@@ -285,6 +419,9 @@ def _sweep(
         # H100s on Modal differed by up to 1.7x per step (2026-12-11): record which one ran it
         r['gpu'] = torch.cuda.get_device_name()
         print('RESULT ' + json.dumps(r), flush=True)
+        if save:
+            with open(f'runs/{save}/result.json', 'w') as f:
+                json.dump(r, f, indent=1)
         out.append(r)
     s = time.time() - t_start
     print(f'B{batch_size}: container ran {s:.0f}s, ~${s * H100_PER_S:.3f} on an H100', flush=True)
@@ -299,7 +436,15 @@ if modal.is_local():
             modal.Image.debian_slim(python_version='3.15')
             .apt_install('tzdata')
             .uv_pip_install(requirements=[REQS])
-            .env({'PYTHONUNBUFFERED': '1', 'TZ': 'Asia/Kolkata'})
+            .env(
+                {
+                    'PYTHONUNBUFFERED': '1',
+                    'TZ': 'Asia/Kolkata',
+                    # compiled kernels kept on a Volume: a new container loads them
+                    'TORCHINDUCTOR_CACHE_DIR': f'{CACHE}/inductor',
+                    'TRITON_CACHE_DIR': f'{CACHE}/triton',
+                }
+            )
             .add_local_dir(
                 'src', f'{R}/src', ignore=['**/__pycache__', '**/*.ipynb', 'scratch.py']
             )
@@ -312,7 +457,20 @@ else:
 app = modal.App('llm-interp-sweep', image=image)
 
 
-@app.function(gpu='H100', volumes={f'{R}/data': modal.Volume.from_name('llm-interp-data')}, timeout=1800)
+compile_cache = modal.Volume.from_name('llm-interp-compile-cache', create_if_missing=True)
+# saved models and training states: pull with `modal volume get llm-interp-runs /<name> runs/`
+runs_vol = modal.Volume.from_name('llm-interp-runs', create_if_missing=True)
+
+
+@app.function(
+    gpu='H100',
+    volumes={
+        f'{R}/data': modal.Volume.from_name('llm-interp-data'),
+        f'{R}/runs': runs_vol,
+        CACHE: compile_cache,
+    },
+    timeout=1800,
+)
 def sweep(
     batch_size: int = 32,
     lrs: str = '1e-3,2e-3,4e-3,8e-3',
@@ -324,13 +482,17 @@ def sweep(
     shapes: str = '8x512',
     seconds: float = 0,
     fast: bool = True,
+    ctxs: str = '512',
+    save: str = '',
+    save_at: str = '',
+    resume: str = '',
 ):
     import os
     import sys
 
     sys.path.insert(0, f'{R}/src')
     os.chdir(R)
-    return _sweep(
+    out = _sweep(
         batch_size,
         lrs,
         tokens,
@@ -341,7 +503,14 @@ def sweep(
         shapes=shapes,
         seconds=seconds,
         fast=fast,
+        ctxs=ctxs,
+        save=save,
+        save_at=save_at,
+        resume=resume,
     )
+    compile_cache.commit()  # what this run compiled, for the next container
+    runs_vol.commit()
+    return out
 
 
 if __name__ == '__main__':
@@ -359,6 +528,10 @@ if __name__ == '__main__':
     p.add_argument('--shapes', default='8x512')
     p.add_argument('--seconds', type=float, default=0)
     p.add_argument('--no-fast', action='store_true')
+    p.add_argument('--ctxs', default='512')
+    p.add_argument('--save', default='')
+    p.add_argument('--save-at', default='')
+    p.add_argument('--resume', default='')
     a = p.parse_args()
     _sweep(
         a.batch_size,
@@ -372,4 +545,8 @@ if __name__ == '__main__':
         shapes=a.shapes,
         seconds=a.seconds,
         fast=not a.no_fast,
+        ctxs=a.ctxs,
+        save=a.save,
+        save_at=a.save_at,
+        resume=a.resume,
     )

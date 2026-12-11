@@ -387,10 +387,144 @@ output matmul is the same); it drops 2.1M of 29.7M params.
 | 49M (val 800) | 1.580 | **1.574** | −0.006 |
 
 Tied learns faster early and the lead shrinks as training goes on: −0.006 at the end is about
-1–2% fewer tokens, inside run-to-run noise (one seed each). At 250M tokens it probably goes to
+4% fewer tokens (by the slope in the RoPE section below; I first said 1–2%), inside run-to-run
+noise (one seed each). At 250M tokens it probably goes to
 zero or turns into a loss, as the speedrun found. Not worth giving up the separate W_U that
 interp reads (direct logit attribution, logit lens). **Keep untied.** ~$0.10.
 Raw: [2026-12-11_tie.jsonl](speedrun/results/2026-12-11_tie.jsonl).
+
+### 2026-12-11: RoPE and a shorter context (H100 80GB HBM3, one container, 49M tokens, full recipe)
+
+Question: does RoPE (`GPTConfig.rope`: q and k rotated by position in each layer, no learned
+pos_embed; these runs used half-split pairs (i, i + Dh/2), since switched to adjacent pairs
+(2i, 2i+1) like the llm repo's apply_rope: the same model up to a fixed reordering of head dims) beat learned positions, and does training at 256
+instead of 512 save money, since stories are short?
+
+Story lengths (tokens, train): median 189, 75% 229, 90% 331, 95% 432; 19% over 256, 2.8% over
+512. A 512 window from a story's start holds 2–3 stories, the later ones attending to unrelated
+text.
+
+How a shorter context is scored: the same 800 val windows of 512 tokens, read in chunks of
+n_ctx overlapping by half (each token after the first chunk sees at least n_ctx/2 before it);
+same tokens per step (B64 at 256). The baseline checkpoint scored this way: 1.357 at 512, 1.376
+in 256 chunks, 1.603 in 128 chunks; part of that is chunks starting mid-story, which a model
+trained on story-start windows never saw. So 'anywhere' trains on windows starting at any token.
+`steady_ms`: ms per step after the first quarter (compiling over), evals left out.
+
+`uv run modal run src/speedrun/sweep.py::sweep --lrs 0.04 --qk-norm --muon --variants wsd+relu2,wsd+relu2+rope,wsd+relu2+rope+c256,wsd+relu2+rope+c256+anywhere`
+
+| variant | ctx | 12M | 25M | 37M | 49M (val 800) | steady ms/step |
+|---|---|---|---|---|---|---|
+| learned pos | 512 | 2.157 | 1.914 | 1.784 | 1.579 | 14.29 |
+| **RoPE** | 512 | 2.058 | 1.855 | 1.746 | **1.554** | 14.96 |
+| RoPE | 256 | 2.062 | 1.858 | 1.744 | 1.562 | 14.94 |
+| RoPE, windows anywhere | 256 | 2.053 | 1.855 | 1.747 | 1.564 | 14.96 |
+
+- **RoPE: −0.026**, ≈13–16% fewer tokens (the loss falls ≈0.15–0.19 per e-fold of tokens here:
+  Muon 1.595 at 49M → 1.430 at 150M), for +4.7% per step: **≈10% cheaper.** The lead shrinks
+  along the run (−0.10, −0.06, −0.04, −0.03), like tying's, so at 250M it may be smaller.
+  The learned baseline reproduced (1.579 vs 1.580).
+- **Context 256: no saving.** The step time didn't move (14.94 vs 14.96): at 512 tokens and 64-dim
+  heads FlashAttention is a small part of the step. And the loss is +0.008 worse. Starting
+  windows anywhere doesn't fix it (1.564). **Keep 512.**
+- RoPE's +0.67 ms/step is the rotation on q and k in 8 layers, forward and backward; maybe
+  fusable, small.
+
+Check after switching to adjacent pairs (2i, 2i+1), same command with `--variants wsd+relu2+rope`
+(another container): 2.048 / 1.847 / 1.735 / **1.546** (vs half-split 1.554), 14.64 ms/step
+(vs 14.96, a different machine). As good or slightly better; the −0.007 is about seed-noise
+size. Raw: [2026-12-11_rope_interleaved.jsonl](speedrun/results/2026-12-11_rope_interleaved.jsonl), ~$0.10.
+
+**Keep RoPE.** Interp cost: no W_pos; position lives in q·k (attention patterns still readable).
+~$0.32. Raw: [2026-12-11_rope_ctx.jsonl](speedrun/results/2026-12-11_rope_ctx.jsonl).
+
+### 2026-12-11: GPT-2 speedrun tricks (H100 80GB HBM3, one container, 49M tokens, recipe R = Muon + WSD + ReLU² + RoPE)
+
+Question: which of RMSNorm, logit soft-cap (30), U-net skips, value embeddings (2 tables: blocks
+0, 1 and 6, 7) pay here, alone and stacked? `steady_ms`: ms/step after compiling, evals left out.
+
+`R=wsd+relu2+rope; uv run modal run src/speedrun/sweep.py::sweep --lrs 0.04 --qk-norm --muon --variants $R,$R+rmsnorm,$R+softcap,$R+unet,$R+valemb,$R+rmsnorm+softcap+unet+valemb`
+
+| variant | params | 12M | 25M | 37M | 49M (val 800) | Δ | ms/step |
+|---|---|---|---|---|---|---|---|
+| R | 29.4M | 2.059 | 1.848 | 1.737 | 1.547 | | 14.71 |
+| + RMSNorm | 29.4M | 2.053 | 1.849 | 1.737 | 1.547 | +0.001 | 14.72 |
+| + soft-cap 30 | 29.4M | 2.043 | 1.840 | 1.727 | 1.544 | −0.003 | 15.61 |
+| **+ U-net skips** | 29.4M | 2.058 | 1.841 | 1.721 | **1.535** | **−0.012** | 14.95 |
+| + value embeds | 33.6M | 2.054 | 1.840 | 1.731 | 1.545 | −0.002 | **39.63** |
+| all four | 33.6M | 2.059 | 1.831 | 1.714 | 1.529 | −0.018 | 40.25 |
+
+- R reproduced (1.547 vs 1.546 in the interleaved RoPE check): noise between containers is small.
+- **U-net skips: keep.** −0.012 ≈ 7% fewer tokens for +1.6% per step: ≈5% cheaper. The lead
+  grows along the run (−0.007 at 25M, −0.016 at 37M) instead of shrinking.
+- RMSNorm: nothing, loss or speed (compile already fuses LayerNorm). Keep LayerNorm.
+- Soft-cap: −0.003 (noise) for +6% per step (tanh over [B T 4097] logits, forward and
+  backward). Drop.
+- Value embeddings: −0.002. Drop. The "2.7× slower step" was **not** value embeddings: by the
+  5th model in one process, torch.compile hit dynamo's recompile_limit (8) for GPT.forward and
+  fell back to eager (log: `hit config.recompile_limit (8)`), so runs 5 and 6 timed eager code.
+  Their losses stand; their ms/step don't. Fixed: `torch._dynamo.reset()` at the start of each
+  run_one. Other sweeps checked: no run's time jumps like this.
+- Probe ([profile_embed.py](speedrun/profile_embed.py), RTX 4060, B16, compiled, no CUDA graphs):
+  an embedding forward + backward alone (4097×512, 8192 tokens) is 0.18 ms, real batches no
+  slower than uniform random ones (1263 distinct tokens, the commonest 489 times: no atomic
+  pile-up). In the model's forward + backward, embedding-backward kernels are 0.30 ms of 80 ms
+  (0.4%), 0.75 ms with 2 value embeds; the whole step +10% with them. **The main embedding
+  costs nothing worth chasing.**
+- Fix checked (4060, 6 runs of a 4×256 model in one process): no `recompile_limit`; ms/step R
+  13.47, +unet 13.43, +softcap 14.15, +valemb 13.94, +rmsnorm 13.27, +unet+valemb 14.09. Value
+  embeds really cost ≈3–4% per step, not 170%; with −0.002 they still don't pay.
+- Pairing note (the user's question): skips go 0→7, 1→6, 2→5, and 3→4. The last isn't a real
+  skip: block 4's input already is block 3's output, so it only scales the residual by
+  (1 + w).
+
+~$0.65 (the slow value-embed runs). Raw: [2026-12-11_tricks.jsonl](speedrun/results/2026-12-11_tricks.jsonl).
+
+### 2026-12-11: 200M tokens, full recipe: target reached (H100 80GB HBM3, two containers)
+
+Question: does the recipe reach the baseline's loss with 200M tokens instead of 492M, and what does
+it cost? Two recipes, each in its own container, saving states for branching (below).
+
+- all four: Muon + WSD + ReLU² + RoPE + U-net + value embeds + RMSNorm + soft-cap (33.6M params)
+- U-net only: Muon + WSD + ReLU² + RoPE + U-net (29.4M params)
+
+`uv run modal run src/speedrun/sweep.py::sweep --lrs 0.04 --qk-norm --muon --variants <recipe> --tokens 200000000 --save <name> --save-at 100,120,140`
+(B32 × 512, 12,207 steps, decay from step 8,544 = 140M tokens.)
+
+| recipe | 50M | 100M | 150M | 200M (val 800) | steady ms/step | to step 10 | container |
+|---|---|---|---|---|---|---|---|
+| all four | 1.679 | 1.557 | 1.487 | **1.3406** | 14.95 | 35.7 s | 237 s, $0.26 |
+| U-net only | 1.680 | 1.563 | 1.492 | **1.3413** | 14.82 | 54.7 s | 257 s, $0.28 |
+
+The same metric for the baseline checkpoint (800 story-start windows): **1.357**. Both beat it.
+
+Checked the other way, with train.py's kind of eval (random story-start windows, here 400
+batches × 32, the same windows for each model, ±0.003 standard error each, much less for the
+paired differences):
+
+| model | tokens | val |
+|---|---|---|
+| baseline (`tinystories_2026-11-29_01-38-50`) | 492M | 1.342 |
+| all four | 200M | 1.327 |
+| U-net only | 200M | 1.326 |
+
+The baseline's "1.333" was its best of 60 evals of 50 random batches each: a lucky draw. Measured
+with many more windows it is 1.342, and **both 200M runs beat it by ≈0.015.**
+
+- **Goal reached at 2.46× fewer tokens: $0.26–0.28 per container vs $0.70.** Of that, training is
+  12,207 × 14.9 ms = 182 s = **$0.20**; the rest is startup, compiling (36–55 s) and evals.
+- At 200M the extra three tricks are worth nothing over U-net alone (−0.0007 / +0.0015): keep
+  the simpler U-net recipe (also better for interp: no value-embedding path, LayerNorm).
+- 1.341 is 0.016 below the target, so fewer tokens should do: branch decays from the saved
+  states (state_99M → a 143M-token run, state_119M → 171M) find out, each ≈$0.10.
+- Compile cache: **didn't help.** The cache check (all four, 49M tokens, a new container after the
+  cache was filled) took 47.7 s to step 10, vs 35.7 s for the container that filled it. Files are
+  on the Volume (`inductor/`, `triton/`); why they aren't used is open. Its loss: 1.531 (1.529
+  before).
+
+Saved (Volume `llm-interp-runs`; `checkpoint.pt` and `result.json` pulled to `runs/<name>/`):
+`speedrun_200m/`, `speedrun_200m_unet/`, each with state_99M.pt, state_119M.pt, state_139M.pt.
+~$0.66 for the three containers. Raw: [2026-12-11_200m.jsonl](speedrun/results/2026-12-11_200m.jsonl).
 
 ## Where this leaves the goal
 
@@ -420,7 +554,12 @@ Update after the sweep: B128 loses too much at equal tokens, so the operating po
 3e. Compile cache on a Modal Volume, so a run doesn't pay ≈45 s of compiling. Then measure the fast
    path's real step time and the 250M-token run.
 4. ~~WSD schedule~~ and ~~ReLU²~~ done 2026-12-11: −0.007 and −0.004, together −0.014 (≈10% fewer tokens).
-5. Architecture: RoPE.
+5. ~~Architecture: RoPE; shorter context~~ done 2026-12-11: RoPE −0.026 at 49M for +4.7% per step
+   (≈10% cheaper), keep; context 256 no faster and +0.008, keep 512. Tied embed/unembed −0.006,
+   noise, keep untied.
+5b. ~~Speedrun tricks~~ done 2026-12-11: U-net skips −0.012 (≈5% cheaper), keep; RMSNorm,
+   soft-cap, value embeddings no gain. (The value-embed runs' 2.7× slower step was
+   torch.compile falling back to eager after 8 recompiles in one process; fixed in sweep.py.)
 6. ~~Model size at equal cost (64 s)~~ done 2026-12-11: 4×512 1.506 < 6×512 1.513 < 8×512 1.519; narrower
    is no faster on an H100, bigger loses. $0.10 of training reaches about 1.506.
 6b. ~~Time-to-target, 210 s~~ done 2026-12-11: 4×512 1.412 (out of capacity), 8×512 1.427 on a slow
