@@ -526,6 +526,58 @@ Saved (Volume `llm-interp-runs`; `checkpoint.pt` and `result.json` pulled to `ru
 `speedrun_200m/`, `speedrun_200m_unet/`, each with state_99M.pt, state_119M.pt, state_139M.pt.
 ~$0.66 for the three containers. Raw: [2026-12-11_200m.jsonl](speedrun/results/2026-12-11_200m.jsonl).
 
+### 2026-12-11: WSD branch decays: fewest tokens that match the baseline (H100, U-net recipe)
+
+Question: is 200M more than needed? Branches resume the U-net run's flat-phase states and decay
+straight away (`--resume runs/speedrun_200m_unet/state_<n>M.pt`, `--tokens` set so the decay
+starts at the saved step), giving the end of a shorter WSD run for the price of its last 30%.
+(A run from scratch would have a slightly shorter warmup: 435 or 523 steps vs 610.)
+
+| total tokens | from state | sweep val (800) | train.py-style val (12.8k windows) | vs baseline, paired | container |
+|---|---|---|---|---|---|
+| 143M | 99M | 1.377 | 1.3615 | +0.0193 ± 0.0003 | 79 s, $0.09 |
+| **171M** | 119M | **1.357** | **1.3411** | **−0.0010 ± 0.0003** | 86 s, $0.09 |
+| 200M | (full run) | 1.341 | 1.3259 | −0.0163 ± 0.0003 | 257 s, $0.28 |
+| baseline, 492M | | 1.357 | 1.3422 | | $0.70 |
+
+- **171M tokens is the threshold: it matches the baseline** (−0.001, just past it), 143M doesn't.
+  2.9× fewer tokens than the baseline.
+- A 171M run from scratch: 10,463 steps × 14.65 ms = 153 s of training = **$0.17**, plus
+  startup/compile/evals ≈ $0.04–0.06 → **≈ $0.21–0.23 per run**, vs $0.70.
+- `to_step10_s` 24.7 s in both branch containers (vs 35.7 / 54.7 s in the 200M runs): maybe the
+  compile cache helping a little; the `cache` counters in results (added after these launched)
+  will say.
+
+~$0.18. Raw: [2026-12-11_branches.jsonl](speedrun/results/2026-12-11_branches.jsonl); models in
+`runs/speedrun_143m_unet/`, `runs/speedrun_171m_unet/`.
+
+### 2026-12-11: decay length and shape at 171M tokens (H100, U-net recipe, branches)
+
+Question: is a 30% linear decay the right cool-down? Four more branches of the U-net run, all
+ending at 171M tokens (10,463 steps), each resumed at the saved state where its decay starts
+(`--decay-frac`, `--decay-shape` in sweep.py; 'sqrt' is 1 − √progress). Schedules plotted in
+prac.ipynb.
+
+| decay | shape | from | sweep val (800) | train.py-style, paired vs baseline | container |
+|---|---|---|---|---|---|
+| 30% (reference) | linear | state_119M | 1.3567 | −0.0010 ± 0.0003 | $0.09 |
+| **42%** | **linear** | state_99M | **1.3548** | **−0.0029** | $0.09 |
+| 18% | linear | state_139M | 1.3621 | +0.0044 | $0.05 |
+| 30% | sqrt | state_119M | 1.3562 | −0.0016 | $0.07 |
+| 42% | sqrt | state_99M | 1.3562 | −0.0016 | $0.09 |
+
+- **Longer decay helps a little:** 42% linear −0.0019 vs 30% (≈1% fewer tokens); 18% clearly
+  worse. sqrt ≈ linear at 30%, worse than linear at 42%. Use **42% linear** from now on.
+  Small: the decay is not where the rest of the cost will come from.
+- **Compile cache works now:** all four containers loaded every graph from the Volume
+  (`fxgraph_cache_hit` 4, `autograd_cache_hit` 3, no misses) and reached step 10 in 8.8–11.5 s,
+  vs 36–55 s compiling. Why the earlier 49M cache check missed is unclear (it ran right after
+  the filling run's commit). Startup + compile is now ≈ $0.015 a run, not ≈ $0.05.
+- (A2's steady 21.7 ms is a measuring artifact of a short run: few steps after its first eval.)
+
+So a 171M run with a 42% decay: 153 s of training ($0.17) + ≈ $0.02–0.03 overhead ≈ **$0.19–0.20**.
+~$0.31. Raw: [2026-12-11_decay.jsonl](speedrun/results/2026-12-11_decay.jsonl).
+
 ## Where this leaves the goal
 
 - Systems: $0.70 → $0.34 for the same tokens.

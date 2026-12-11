@@ -43,6 +43,8 @@ def run_one(
     muon: bool = False,
     adam_lr: float = 2e-3,
     schedule: str = 'cosine',
+    decay_frac: float = 0.3,
+    decay_shape: str = 'linear',
     mlp_act: str = 'relu',
     tie: bool = False,
     rope: bool = False,
@@ -70,7 +72,8 @@ def run_one(
     norm gains, biases) on AdamW at adam_lr. Both follow the same schedule shape.
 
     schedule 'cosine': warmup 5% of steps, cosine down to 0.1 x. 'wsd' (warmup-stable-decay):
-    warmup 5%, flat at the peak, then linear down to 0 over the last 30%.
+    warmup 5%, flat at the peak, then down to 0 over the last decay_frac (30%): decay_shape
+    'linear', or 'sqrt' (1 - sqrt(progress): drops fast, then eases into 0).
     mlp_act: 'relu' or 'relu2' (GPTConfig.mlp_act). tie: unembed shares embed's weight
     (on AdamW, getting both gradients). rope: RoPE in attention, no learned pos_embed.
     anywhere: training windows start at any token, not only at a story's first.
@@ -209,7 +212,8 @@ def run_one(
             flush=True,
         )
     cosine = LRSchedule(max_lr=max_lr, warmup=max(1, steps // 20), min_lr_frac=0.1)
-    decay_from = int(steps * 0.7)
+    decay_from = round(steps * (1 - decay_frac))
+    assert decay_shape in ('linear', 'sqrt'), decay_shape
     if start or save_steps:  # resuming is exact only from the flat phase
         assert schedule == 'wsd', 'checkpoints to resume from: WSD only'
         for s_ in [start, *save_steps]:
@@ -224,7 +228,8 @@ def run_one(
             return (step + 1) / cosine.warmup
         if step < decay_from:
             return 1.0
-        return 1 - (step - decay_from) / (steps - decay_from)
+        progress = (step - decay_from) / (steps - decay_from)
+        return 1 - (progress if decay_shape == 'linear' else progress**0.5)
 
     # val windows read in chunks of n_ctx: offsets 0, stride, 2 stride, ...; the first
     # chunk scores all its tokens, each later one only its last stride (new) tokens
@@ -313,6 +318,8 @@ def run_one(
         'qk_norm': qk_norm,
         'muon': muon,
         'schedule': schedule,
+        'decay_frac': decay_frac,
+        'decay_shape': decay_shape,
         'mlp_act': mlp_act,
         'shape': shape,
         'fast': fast,
@@ -327,6 +334,13 @@ def run_one(
         'n_ctx': n_ctx,
         'steady_ms': round(steady_ms, 2),
         'to_step10_s': round(to_step10_s, 1),
+        # compile cache use: *_hit means loaded from TORCHINDUCTOR_CACHE_DIR, *_miss compiled
+        'cache': {
+            k: v
+            for name in ('inductor', 'aot_autograd')
+            for k, v in torch._dynamo.utils.counters[name].items()
+            if 'cache_hit' in k or 'cache_miss' in k
+        },
         'resumed_from_step': start or None,
         'tokens': steps * batch_size * n_ctx,
         'steps': steps,
@@ -352,6 +366,8 @@ def _sweep(
     save: str = '',
     save_at: str = '',
     resume: str = '',
+    decay_frac: float = 0.3,
+    decay_shape: str = 'linear',
 ) -> list[dict]:
     """Every learning rate in lrs for every variant and shape: comma-separated lists.
     A variant is 'base' or a '+'-joined set of 'wsd' (schedule), 'relu2' (MLP
@@ -410,6 +426,8 @@ def _sweep(
             save_dir=f'runs/{save}' if save else '',
             save_at=tuple(int(float(m) * 10**6) for m in save_at.split(',') if m),
             resume=resume,
+            decay_frac=decay_frac,
+            decay_shape=decay_shape,
             n_ctx=ctx,
             shape=shape,
             seconds=seconds,
@@ -486,6 +504,8 @@ def sweep(
     save: str = '',
     save_at: str = '',
     resume: str = '',
+    decay_frac: float = 0.3,
+    decay_shape: str = 'linear',
 ):
     import os
     import sys
@@ -507,6 +527,8 @@ def sweep(
         save=save,
         save_at=save_at,
         resume=resume,
+        decay_frac=decay_frac,
+        decay_shape=decay_shape,
     )
     compile_cache.commit()  # what this run compiled, for the next container
     runs_vol.commit()
@@ -532,6 +554,8 @@ if __name__ == '__main__':
     p.add_argument('--save', default='')
     p.add_argument('--save-at', default='')
     p.add_argument('--resume', default='')
+    p.add_argument('--decay-frac', type=float, default=0.3)
+    p.add_argument('--decay-shape', default='linear')
     a = p.parse_args()
     _sweep(
         a.batch_size,
@@ -549,4 +573,6 @@ if __name__ == '__main__':
         save=a.save,
         save_at=a.save_at,
         resume=a.resume,
+        decay_frac=a.decay_frac,
+        decay_shape=a.decay_shape,
     )
