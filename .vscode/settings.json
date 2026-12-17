@@ -24,6 +24,10 @@
         // per cell: the `# [?]` markers' shapes
         "source.fillShapes": "explicit"
     },
+    // lecture code: read it here, type it by hand in src/interp/self
+    "files.readonlyInclude": {
+        "src/interp/udemy/**": true
+    },
     // Testing panel + run buttons in the gutter
     "python.testing.pytestEnabled": true,
     "python.testing.unittestEnabled": false,

@@ -1,6 +1,6 @@
 # Helpers for probe cells. Part of nbtools (copyable alone into any project with IPython, which
 # brings `executing`):
-#     from nbtools import probe, show
+#     from nbtools import echo, probe, show
 #
 #     show(ins, ins.shape, ins.nonzero())
 #     ins = tensor([[0., 1., 0., 0., 1., 0.]])
@@ -14,6 +14,10 @@
 #     3 rows
 #     show(f'`max err`: {e:.2e}')  # `...` in a literal string is coloured like a name
 #     max err: 1.91e-05
+#
+#     echo(ins.shape, ins.sum())   # only the values, one per line
+#     torch.Size([1, 6])
+#     tensor(2.)
 #
 # The `name =` part is coloured where it renders (a terminal, Jupyter); not into files/logs, or
 # with NO_COLOR set. STYLE picks the look; SHOW_STYLE=B overrides it for one run.
@@ -87,6 +91,13 @@ def show(*values):
         expr, eq = STYLES[STYLE] if color_on() else ('', '')
         label = f'{paint(name, expr)} {paint("=", eq)}'
         print(label + ('\n' if '\n' in text else ' ') + text)
+
+
+def echo(*values):
+    # show without the names: print with each value on its own line. `name` is coloured in
+    # every string (show does it only in literal ones)
+    for value in values:
+        print(ticks(value) if isinstance(value, str) else value)
 
 
 def ticks(text: str) -> str:
