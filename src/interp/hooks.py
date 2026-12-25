@@ -41,11 +41,14 @@ def tokens(tok: Tokenizer, idx: Tensor) -> list[str]:
 class Cache(Protocol):  # what run_with_cache returns
     logits: Tensor  # [B T V]
     embed: Tensor  # [B T D]
-    pos: Tensor  # [T D]
+    pos: Tensor | None  # [T D], None for a RoPE model (no learned positions)
     attn: list[Tensor]  # L * [[B T D]]
     mlp: list[Tensor]  # L * [[B T D]]
+    q: list[Tensor]  # L * [[B H T Dh]], as attention sees them (after qk_norm, RoPE)
+    k: list[Tensor]  # L * [[B H T Dh]]
     z: list[Tensor]  # L * [[B T H Dh]], each head's output before attn.out mixes them
     final: Tensor  # [B T D]
+    unet: bool  # U-net skips: the residual stream is then not a sum of the writes
 
 
 @torch.no_grad()
@@ -71,6 +74,8 @@ def run_with_cache(model: GPT, idx: Tensor) -> Cache:
     for i, block in enumerate(model.blocks):
         handles.append(block.attn.register_forward_hook(save(f'attn{i}')))
         handles.append(block.mlp.register_forward_hook(save(f'mlp{i}')))
+        handles.append(block.attn.hook_q.register_forward_hook(save(f'q{i}')))
+        handles.append(block.attn.hook_k.register_forward_hook(save(f'k{i}')))
         handles.append(block.attn.hook_z.register_forward_hook(save(f'z{i}')))
     try:
         logits = model(idx)  # [B T V]
@@ -82,18 +87,31 @@ def run_with_cache(model: GPT, idx: Tensor) -> Cache:
     return namespace(
         logits=logits,  # [B T V]
         embed=acts['embed'],  # [B T D]
-        pos=acts['pos'],  # [T D]
+        pos=acts.get('pos'),  # [T D] or None
         attn=[acts[f'attn{i}'] for i in range(L)],  # L * [[B T D]]
         mlp=[acts[f'mlp{i}'] for i in range(L)],  # L * [[B T D]]
+        q=[acts[f'q{i}'] for i in range(L)],  # L * [[B H T Dh]]
+        k=[acts[f'k{i}'] for i in range(L)],  # L * [[B H T Dh]]
         z=[acts[f'z{i}'] for i in range(L)],  # L * [[B T H Dh]]
         final=acts['final'],  # [B T D], the residual stream entering ln_final
+        unet=model.cfg.unet,
     )
 
 
+def _start(cache: Cache) -> tuple[list[str], list[Tensor]]:
+    """The writes before block 0: embed, and pos if the model has learned positions.
+    Refuses a U-net model, whose blocks also get earlier blocks' outputs again, so the
+    residual stream is not the sum of the writes and the sums below would be wrong."""
+    assert not cache.unet, 'U-net skips: the residual stream is not a sum of the writes'
+    if cache.pos is None:
+        return ['embed'], [cache.embed]
+    return ['embed', 'pos'], [cache.embed, cache.pos.expand_as(cache.embed)]
+
+
 def decompose(cache: Cache) -> namespace:
-    """Every write into the residual stream, in order: embed, pos, attn0, mlp0, ..."""
-    names = ['embed', 'pos']
-    parts = [cache.embed, cache.pos.expand_as(cache.embed)]
+    """Every write into the residual stream, in order: embed, pos, attn0, mlp0, ...
+    (no pos for a RoPE model)."""
+    names, parts = _start(cache)
     for i, (a, m) in enumerate(zip(cache.attn, cache.mlp, strict=True)):
         names += [f'attn{i}', f'mlp{i}']
         parts += [a, m]
@@ -113,9 +131,8 @@ def head_writes(model: GPT, cache: Cache, layer: int) -> Tensor:
 
 def decompose_heads(model: GPT, cache: Cache) -> namespace:
     """decompose with every attn split into its heads (L0H0, ...) and its bias (b0):
-    embed, pos, then per layer L{i}H0..L{i}H{H-1}, b{i}, mlp{i}."""
-    names = ['embed', 'pos']
-    parts = [cache.embed, cache.pos.expand_as(cache.embed)]
+    embed, pos (not for RoPE), then per layer L{i}H0..L{i}H{H-1}, b{i}, mlp{i}."""
+    names, parts = _start(cache)
     for i, m in enumerate(cache.mlp):
         heads = head_writes(model, cache, i)  # [B T H D]
         names += [f'L{i}H{h}' for h in range(heads.shape[2])] + [f'b{i}', f'mlp{i}']
@@ -130,7 +147,7 @@ def accumulated_resid(cache: Cache) -> Tensor:
     """The residual stream before block 0 (embed + pos) and after each block: L + 1
     partial sums of the writes, the last one final."""
     # out: [L+1 B T D]
-    resid = cache.embed + cache.pos  # [B T D]
+    resid = sum(_start(cache)[1])  # [B T D]
     out = [resid]
     for a, m in zip(cache.attn, cache.mlp, strict=True):
         resid = resid + a + m
@@ -149,7 +166,7 @@ def logit_lens(model: GPT, resid: Tensor) -> Tensor:
 def resid_pre(cache: Cache, layer: int) -> Tensor:
     """The residual stream entering block layer, rebuilt from the writes before it."""
     # out: [B T D]
-    resid = cache.embed + cache.pos  # [B T D]
+    resid = sum(_start(cache)[1])  # [B T D]
     for a, m in zip(cache.attn[:layer], cache.mlp[:layer], strict=True):
         resid = resid + a + m
     return resid  # [B T D]
@@ -158,13 +175,11 @@ def resid_pre(cache: Cache, layer: int) -> Tensor:
 def attention_pattern(model: GPT, cache: Cache, layer: int) -> Tensor:
     """How much each head of one layer attends from each query position (row, summing
     to 1) to each key position: softmax(q k / sqrt(Dh)), causal. The fused kernel never
-    builds it, so it is rebuilt from ln1 of the residual entering the block; pattern @ v
-    gives back cache.z."""
+    builds it, so it is rebuilt from the q and k the cache caught (after qk_norm and
+    RoPE, so it holds for every variant); pattern @ v gives back cache.z. model is not
+    needed any more: kept so older notebooks still call it the same way."""
     # out: [B H T T]
-    attn = model.blocks[layer].attn
-    x = model.blocks[layer].ln1(resid_pre(cache, layer))  # [B T D]
-    q = einsum(x, attn.W_Q, 'B T D, H D Dh -> B H T Dh')
-    k = einsum(x, attn.W_K, 'B T D, H D Dh -> B H T Dh')
+    q, k = cache.q[layer], cache.k[layer]  # each [B H T Dh]
     scores = einsum(q, k, 'B H Tq Dh, B H Tk Dh -> B H Tq Tk') / q.shape[-1] ** 0.5
     T = scores.shape[-1]
     future = torch.ones(T, T, dtype=torch.bool, device=scores.device).triu(

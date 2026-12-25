@@ -3,6 +3,7 @@ runs/<prefix>_<timestamp>/, then sample from its best checkpoint.
 
     uv run python src/main.py --steps 200
     uv run python src/main.py --data tinystories  # tokenizes data/ on first use
+    uv run python src/main.py --data tinystories --rope  # runs/tinystories_rope_<time>
 """
 
 import argparse
@@ -38,6 +39,11 @@ def main():
         type=int,
         help=f'optimizer steps (default: {DEFAULT_STEPS})',
     )
+    parser.add_argument(
+        '--rope',
+        action='store_true',
+        help='RoPE in attention instead of learned positions; runs/<prefix>_rope_<time>',
+    )
     args = parser.parse_args()
 
     torch.manual_seed(0)  # the same weights and batches every run
@@ -54,6 +60,7 @@ def main():
             n_heads=8,
             n_layers=8,
             tie_embed=False,  # W_U its own matrix, for interp
+            rope=args.rope,
         )
         # 16k tokens a step either way; an eval is 100 batches, so not every 100 steps
         train_kw = {'batch_size': 32, 'eval_every': 500, 'snapshots': True}
@@ -63,7 +70,12 @@ def main():
         tok = CharTokenizer(text)
         data = splits(tok, text)
         gpt_cfg = GPTConfig(
-            d_vocab=tok.vocab_size, n_ctx=256, d_model=256, n_heads=8, n_layers=6
+            d_vocab=tok.vocab_size,
+            n_ctx=256,
+            d_model=256,
+            n_heads=8,
+            n_layers=6,
+            rope=args.rope,
         )
         prompt = tok.encode('\n')
         train_kw = {}
@@ -71,7 +83,9 @@ def main():
     train_cfg = TrainConfig(steps=args.steps or DEFAULT_STEPS[args.data], **train_kw)
     model = GPT(gpt_cfg).to('cuda')
     config = {'data': args.data, 'gpt': asdict(gpt_cfg), 'train': asdict(train_cfg)}
-    with Run(PREFIX[args.data], config) as run:
+    # its own prefix: latest_run('tinystories') still finds the learned-positions run
+    prefix = PREFIX[args.data] + ('_rope' if args.rope else '')
+    with Run(prefix, config) as run:
         show(f'`params`: {sum(p.numel() for p in model.parameters()):,}')
         train(model, data, train_cfg, run)
         # inside the run, so the sample lands in its run.log too. The best val loss

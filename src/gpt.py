@@ -27,8 +27,9 @@ def make_norm(kind: str, d_model: int) -> nn.Module:
 class FlashAttention(nn.Module):
     """Causal self-attention, all heads at once in one fused kernel.
 
-    Hook points (nn.Identity, for register_forward_hook): hook_z, each head's output
-    [B T H Dh] before out mixes the heads. W_Q, W_K, W_V, W_O: the weights per head,
+    Hook points (nn.Identity, for register_forward_hook): hook_q and hook_k, each head's
+    query and key [B H T Dh] as the dot product sees them (after qk_norm and RoPE);
+    hook_z, each head's output [B T H Dh] before out mixes the heads. W_Q, W_K, W_V, W_O: the weights per head,
     as TransformerLens shapes them.
 
     qk_norm: RMSNorm each head's q and k (a learned gain per dim) before the dot
@@ -49,6 +50,8 @@ class FlashAttention(nn.Module):
         self.n_heads = n_heads
         self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
         self.out = ResidualProj(d_model, d_model)
+        self.hook_q = nn.Identity()
+        self.hook_k = nn.Identity()
         self.hook_z = nn.Identity()
         d_head = d_model // n_heads
         self.q_norm = nn.RMSNorm(d_head) if qk_norm else None
@@ -79,6 +82,7 @@ class FlashAttention(nn.Module):
             q, k = self.q_norm(q), self.k_norm(k)  # each [B H T Dh]
         if self.rope:
             q, k = self._rotate(q), self._rotate(k)  # each [B H T Dh]
+        q, k = self.hook_q(q), self.hook_k(k)  # each [B H T Dh]
         if block_mask is None:
             z = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # [B H T Dh]
         else:  # document masking: causal, and only within the token's own story

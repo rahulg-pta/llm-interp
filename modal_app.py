@@ -107,12 +107,16 @@ def check():
     print(f'{(time.perf_counter() - t0) / 50:.3f} s/step (RTX 4060: 0.193)')
 
 
-@app.function(gpu=GPUS, volumes=VOLUMES, timeout=6 * 3600)
-def train(data: str = 'tinystories', steps: int = 0):
-    """src/main.py, its run folder on the runs Volume. steps 0: main.py's default."""
+# eager 30M GPT at B32: the same $ per token on H100, L40S and A100, but ~2x faster
+@app.function(gpu=['H100', *GPUS], volumes=VOLUMES, timeout=6 * 3600)
+def train(data: str = 'tinystories', steps: int = 0, rope: bool = False):
+    """src/main.py, its run folder on the runs Volume. steps 0: main.py's default;
+    rope: RoPE instead of learned positions (main.py --rope)."""
     cmd = ['python', 'src/main.py', '--data', data]
     if steps:
         cmd += ['--steps', str(steps)]
+    if rope:
+        cmd += ['--rope']
     try:
         subprocess.run(cmd, cwd=R, check=True)
     finally:
